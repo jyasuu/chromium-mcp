@@ -1,0 +1,10 @@
+<!doctype html><html><head><title>Dynamic</title></head><body><main><h1>Dynamic</h1>
+<div id="status">loading…</div><div id="temp">temporary banner</div><div id="late" style="display:none">late element</div>
+<button id="go" onclick="start()">Start</button><a id="nav" href="/about.html" onclick="setTimeout(()=>{location.href='/about.html'},600);return false">Soon</a>
+</main>
+<script>
+setTimeout(()=>{document.getElementById('status').textContent='Data ready'}, 800);
+setTimeout(()=>{document.getElementById('temp').remove()}, 1200);
+setTimeout(()=>{document.getElementById('late').style.display='block'}, 1000);
+function start(){ fetch('/api/slow?ms=900').then(r=>r.json()).then(()=>{document.getElementById('status').textContent='Request done'}); }
+</script></body></html>

@@ -1,0 +1,12 @@
+<!doctype html><html><head><title>Console</title></head><body><main><h1>Console</h1>
+<button id="boom" onclick="setTimeout(()=>{ null.explode() }, 50)">Throw</button>
+<button id="warn" onclick="console.warn('careful', {a: 1})">Warn</button>
+<button id="miss" onclick="fetch('/missing.json')">Missing</button></main>
+<script>
+console.log('hello log', 42);
+console.info('hello info');
+console.warn('deprecated thing');
+console.warn('deprecated thing');
+console.warn('deprecated thing');
+console.error('startup failed:', 'code 7');
+</script></body></html>

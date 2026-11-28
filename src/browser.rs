@@ -7,6 +7,8 @@
 //! serialized against the single page (simple and predictable for an LLM
 //! driving the browser turn by turn).
 
+use std::sync::Arc;
+
 use anyhow::{anyhow, Context, Result};
 use chromiumoxide::cdp::browser_protocol::page::{CaptureScreenshotFormat, PrintToPdfParams};
 use chromiumoxide::page::ScreenshotParams;
@@ -16,19 +18,37 @@ use serde_json::Value;
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 
-struct Session {
-    browser: Browser,
+use crate::console::ConsoleLog;
+use crate::guardrails::Guard;
+use crate::network::NetLog;
+use crate::snapshot::RefStore;
+
+pub(crate) struct Session {
+    pub(crate) browser: Browser,
     // Keep the CDP event-loop handler task alive for as long as the browser is.
     _handler_task: JoinHandle<()>,
-    page: Page,
+    /// The "current" tab: every tool acts on this page.
+    pub(crate) page: Page,
     profile_dir: std::path::PathBuf,
+    /// Target ids of pages the optional features (network log, console log,
+    /// guardrails) are already attached to.
+    pub(crate) attached: std::collections::HashSet<String>,
 }
 
 pub struct BrowserManager {
     headless: bool,
     chrome_path: Option<String>,
     chrome_flags: Vec<String>,
-    session: Mutex<Option<Session>>,
+    pub(crate) session: Mutex<Option<Session>>,
+    /// Refs handed out by the opt-in `snapshot` feature. Empty (and never
+    /// touched) unless that feature is used.
+    pub(crate) refs: Mutex<RefStore>,
+    /// Opt-in `network` feature: request log fed from CDP events.
+    pub(crate) net: Option<Arc<NetLog>>,
+    /// Opt-in `guardrails` feature: navigation policy, budget, risky actions.
+    pub(crate) guard: Option<Arc<Guard>>,
+    /// Opt-in `observe` feature: console / page-error log.
+    pub(crate) console: Option<Arc<ConsoleLog>>,
 }
 
 impl BrowserManager {
@@ -43,12 +63,29 @@ impl BrowserManager {
             chrome_path,
             chrome_flags,
             session: Mutex::new(None),
+            refs: Mutex::new(RefStore::default()),
+            net: None,
+            guard: None,
+            console: None,
         }
+    }
+
+    /// Attach the optional feature state. Call before sharing the manager.
+    pub fn with_hooks(
+        mut self,
+        net: Option<Arc<NetLog>>,
+        guard: Option<Arc<Guard>>,
+        console: Option<Arc<ConsoleLog>>,
+    ) -> Self {
+        self.net = net;
+        self.guard = guard;
+        self.console = console;
+        self
     }
 
     /// Ensure a browser + page exist (launching one if needed), then run
     /// `f` against a clone of the current page while holding the lock.
-    async fn with_page<F, Fut, T>(&self, f: F) -> Result<T>
+    pub(crate) async fn with_page<F, Fut, T>(&self, f: F) -> Result<T>
     where
         F: FnOnce(Page) -> Fut,
         Fut: std::future::Future<Output = Result<T>>,
@@ -117,11 +154,18 @@ impl BrowserManager {
 
             let page = browser.new_page("about:blank").await?;
 
+            // Opt-in features hook into the page before its first navigation
+            // so no request or document load is missed.
+            self.attach_hooks(&page).await?;
+            let mut attached = std::collections::HashSet::new();
+            attached.insert(page.target_id().inner().clone());
+
             *guard = Some(Session {
                 browser,
                 _handler_task,
                 page,
                 profile_dir,
+                attached,
             });
         }
 
@@ -131,13 +175,58 @@ impl BrowserManager {
     }
 
     pub async fn navigate(&self, url: &str) -> Result<String> {
-        self.with_page(|page| async move {
+        let title = self
+            .with_page(|page| async move {
             page.goto(url).await?;
             page.wait_for_navigation().await?;
             let title = page.get_title().await?.unwrap_or_default();
             Ok(title)
         })
-        .await
+        .await?;
+        // A navigation means a new document: any snapshot refs are stale.
+        self.refs.lock().await.reset();
+        Ok(title)
+    }
+
+    /// Attach the enabled optional features (request log, console log,
+    /// navigation guardrails) to `page`.
+    pub(crate) async fn attach_hooks(&self, page: &Page) -> Result<()> {
+        if let Some(net) = &self.net {
+            crate::network::attach(page, net.clone()).await?;
+        }
+        if let Some(console) = &self.console {
+            crate::console::attach(page, console.clone()).await?;
+        }
+        if let Some(guard) = &self.guard {
+            crate::guardrails::attach(page, guard.clone()).await?;
+        }
+        Ok(())
+    }
+
+    /// Run `f` on a brand-new tab of the same browser, then close it. The
+    /// shared page is untouched, so a long job (e.g. `explore`) never disturbs
+    /// what the agent is looking at. The guardrails navigation policy is
+    /// applied to the new tab as well.
+    pub(crate) async fn with_new_tab<F, Fut, T>(&self, f: F) -> Result<T>
+    where
+        F: FnOnce(Page) -> Fut,
+        Fut: std::future::Future<Output = Result<T>>,
+    {
+        // Make sure Chrome is running (launches it on first use).
+        self.with_page(|_| async { Ok(()) }).await?;
+        let page = {
+            let guard = self.session.lock().await;
+            let session = guard
+                .as_ref()
+                .ok_or_else(|| anyhow!("browser session is not available"))?;
+            session.browser.new_page("about:blank").await?
+        };
+        if let Some(g) = &self.guard {
+            crate::guardrails::attach(&page, g.clone()).await?;
+        }
+        let result = f(page.clone()).await;
+        let _ = page.close().await;
+        result
     }
 
     pub async fn current_url(&self) -> Result<String> {
@@ -346,6 +435,7 @@ impl BrowserManager {
     }
 
     pub async fn close(&self) -> Result<()> {
+        self.refs.lock().await.reset();
         let mut guard = self.session.lock().await;
         if let Some(mut session) = guard.take() {
             let _ = session.browser.close().await;

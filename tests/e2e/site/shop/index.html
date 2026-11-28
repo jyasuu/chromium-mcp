@@ -1,0 +1,12 @@
+<!doctype html><html><head><title>Shop Home</title></head><body><main>
+<h1>Shop</h1>
+<nav>
+ <a href="/shop/product/1">Product 1</a> <a href="/shop/product/2">Product 2</a> <a href="/shop/product/3">Product 3</a>
+ <a href="/shop/category.html">Category</a> <a href="/shop/search.html?q=a">Search</a>
+ <a href="/shop/logout">Log out</a> <a href="/shop/account/delete">Delete account</a>
+ <a href="https://example.org/ext">External</a> <a href="mailto:a@b.c">Mail</a> <a href="#top">Top</a>
+</nav>
+<button id="buy" onclick="document.title='CLICKED'">Buy now</button>
+<ul id="list"></ul></main>
+<script>fetch('/api/products').then(r=>r.json()).then(j=>{document.getElementById('list').innerHTML=j.items.map(i=>'<li>'+i+'</li>').join('')});</script>
+</body></html>
