@@ -37,6 +37,9 @@ pub enum Feature {
     /// `tab_new`, `tab_list`, `tab_switch`, `tab_close`: several tabs; all
     /// other tools act on the current one.
     Tabs,
+    /// `save_mhtml`: save the current page as a single-file MHTML on the
+    /// server's disk.
+    Archive,
 }
 
 /// Presets that hide core tools to shrink the tool list (tool descriptions
@@ -90,7 +93,7 @@ pub struct Features {
 
 impl Features {
     /// Every concrete feature (i.e. everything except the `All` alias).
-    const CONCRETE: &'static [Feature] = &[Feature::Snapshot, Feature::Network, Feature::Guardrails, Feature::Locators, Feature::Record, Feature::Explore, Feature::Uimap, Feature::Observe, Feature::Tabs];
+    const CONCRETE: &'static [Feature] = &[Feature::Snapshot, Feature::Network, Feature::Guardrails, Feature::Locators, Feature::Record, Feature::Explore, Feature::Uimap, Feature::Observe, Feature::Tabs, Feature::Archive];
 
     pub fn from_list(list: &[Feature]) -> Self {
         let mut enabled = BTreeSet::new();
@@ -163,7 +166,8 @@ mod tests {
         assert!(f.has(Feature::Uimap));
         assert!(f.has(Feature::Observe));
         assert!(f.has(Feature::Tabs));
-        assert_eq!(f.names(), vec!["snapshot", "network", "guardrails", "locators", "record", "explore", "uimap", "observe", "tabs"]);
+        assert!(f.has(Feature::Archive));
+        assert_eq!(f.names(), vec!["snapshot", "network", "guardrails", "locators", "record", "explore", "uimap", "observe", "tabs", "archive"]);
     }
 
     #[test]

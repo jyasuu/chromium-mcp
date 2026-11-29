@@ -70,7 +70,8 @@
 - [x] 輸入語意：取代→`fill`、附加→`pressSequentially`、`press_key_after`→`press`、`select_ref`→`selectOption`；相鄰同欄位 fill 只留最後一筆
 - [x] 頁面字串轉義，避免跳出產生的程式碼
 - [x] **匯出的腳本在真實 Playwright 下執行通過**（含負向對照：竄改斷言後會失敗）
-- [ ] HAR / MHTML 匯出（尚未做；優先度低）
+- [x] MHTML 匯出：見下方 `archive` 特性
+- [ ] ~~HAR 匯出~~ **刻意不做**：`NetLog` 沒有 headers、timing 細項與 body，輸出的「HAR」格式看似標準實則殘缺，反而誤導
 
 ### Phase 6 — `explore` + `uimap` 特性
 - [x] `explore`：BFS 爬梳，獨立 tab（共用頁面不受影響），同源、只跟連結、不點按鈕不送表單
@@ -90,7 +91,11 @@
 - [x] `--tools full|explore|minimal` 與 `--hide-tools`（未知名稱拒絕啟動）
 - [x] 量測並記錄每個特性的 `tools/list` 成本（README 表格）
 - [ ] ~~`--compact-schemas`~~ **刻意不做**：量測顯示只去 schema 雜訊僅省 2%；去掉參數說明省 29%，但合法值（`state`、`level`、`resource_types`…）只寫在參數說明裡，會以降低呼叫正確率換 token
-- [ ] HTTP transport 的每 session 獨立 BrowserContext（未做；目前所有 session 共用一個瀏覽器與「目前 tab」）
+- [x] `archive` 特性：`save_mhtml` 存成單一 `.mhtml` 於伺服器端 `--save-dir`，只回傳路徑與大小；檔名白名單、預設不覆蓋、大小上限、不留殘檔；唯讀模式可用、不耗步
+- [x] HTTP `--isolate-sessions`：每個 MCP session 獨立 Chrome（cookie / tab / profile）與獨立 ref、請求與 console 日誌、錄製器、爬梳結果、guardrails 預算與待核准狀態；UI map 維持共用
+- [x] 資源保護：`--max-sessions`（上限，結束釋放）、`--session-idle-secs`（閒置回收，操作進行中不回收、閒置從操作結束算起，回收後下次呼叫自動重啟）、session 結束與關機時清理 Chrome 與 profile 目錄
+- [x] 預設行為不變：未加旗標時仍是所有 HTTP session 共用一個瀏覽器與 tab（原始設計，供「每次呼叫開新 session」的客戶端使用）
+- [x] HTTP transport 端到端測試（先前完全沒測過）
 
 ## 已知限制 / 風險
 
@@ -111,10 +116,10 @@
 ## 驗證紀錄
 
 - 編譯器：Rust 1.91.1。`cargo build` 無警告。
-- 單元測試 94 項通過（snapshot 渲染 / network 環狀緩衝與篩選 / guardrails 政策 / record 匯出與轉義 / sitemap 範本與爬梳邊界 / uimap 儲存與漂移比對 / console 環狀緩衝 / tab id 解析 / tool profile / NetLog 亂序事件 / feature 解析 / 輸出預算 …）。
+- 單元測試 104 項通過（snapshot 渲染 / network 環狀緩衝與篩選 / guardrails 政策 / record 匯出與轉義 / sitemap 範本與爬梳邊界 / uimap 儲存與漂移比對 / console 環狀緩衝 / tab id 解析 / tool profile / NetLog 亂序事件 / session 名額與 for_session 獨立性 / BusyGuard / profile 目錄唯一性 / archive 路徑與寫入 / feature 解析 / 輸出預算 …）。
 - 協定冒煙測試（`tests/e2e/run_smoke_tools.py`）：
   - 預設工具清單 = 原版 12 個，完全一致
-  - 13 項：預設 12 個工具、九個特性各自單獨啟用、`all`、環境變數、逗號清單 / 重複項目 → 工具集合與預期完全相符
+  - 14 項：預設 12 個工具、十個特性各自單獨啟用、`all`、環境變數、逗號清單 / 重複項目 → 工具集合與預期完全相符
 - **真實瀏覽器端到端**（Chromium 158，取自 npm 套件 `@sparticuz/chromium`，`CHROME_PATH=/tmp/chromium`）：
   - `run_snapshot.py`：27 項（輸入 / 勾選 / 下拉選取 / 點擊導航 / diff / scope / 失效 ref …）
   - `run_network.py`：15 項（含 request body 擷取、`since_last_call`、回應 body）
@@ -122,6 +127,8 @@
   - `run_locators.py`：29 項（含真實感頁面 clean HTML 縮小 86%）
   - `run_explore.py`：36 項（爬蟲從未請求 logout / delete / 站外 / 同範本其他頁；共用 tab 不受影響；max_pages / max_depth / include / exclude / per_template；寫碟；guardrails 與唯讀）
   - `run_uimap.py`：24 項（儲存 / 路徑穿越 / 漂移偵測 / 重啟後仍在 / 同範本不同 id）
+  - `run_http.py`：42 項（HTTP 傳輸：共用模式的跨 session 行為與並行、爬梳期間另一 session 仍即時回應；隔離模式的頁面 / cookie / ref / 日誌 / 錄製器 / 預算隔離、名額上限與釋放、4 個 session 同時啟動、閒置回收、長呼叫不被回收、關機後無殘留 Chrome 與 profile、旗標驗證）
+  - `run_archive.py`：19 項（真實 MHTML、內容不回傳、不覆蓋、路徑穿越被拒、大小上限、唯讀可用）
   - `run_profiles.py`：15 項（profile 隱藏範圍、`--hide-tools`、未知名稱拒絕啟動、隱藏的工具無法呼叫、清單大小量測）
   - `run_observe.py`：38 項（延遲文字 / 元素 / 導航、慢速 XHR 的 network_idle、逾時訊息、console 各等級與來源、重複折疊）
   - `run_tabs.py`：32 項（獨立頁面狀態、window.open 彈出、關閉回退、新 tab 與彈出視窗的 hook、guardrails）
@@ -141,6 +148,14 @@ Phase 7 的端到端測試抓到**兩個只在重複執行下才會出現的真�
 2. **`network_idle` 在動作之後立刻呼叫會誤判「已閒置」**：事件尚未送達時頁面已安靜超過 500ms。修法：安靜期不得早於該次 `wait_for` 呼叫開始（因此至少等 500ms）。修復前 observe 套件約 1/3 失敗，修復後 12/12 通過。
 
 最後把所有套件各連跑 3 次（record 2 次）皆 0 失敗。
+
+Phase 7 之後（HTTP 隔離與 archive）又抓到 3 個真實問題，皆已修復並有測試：
+
+1. **profile 目錄可能撞名**：名稱只含 pid + 毫秒，兩個 Chrome 在同一毫秒啟動會共用同一目錄（隔離模式會頻繁觸發）。加入行程內序號；單元測試 1000 次不重複。
+2. **閒置回收會在長操作結束的瞬間關掉瀏覽器**：`last_used` 只在操作開始時更新，跑 9 秒的呼叫結束時系統看到「已閒置 9 秒」就立刻關閉，agent 來不及使用結果（對最長 150 秒的 `explore` 尤其嚴重）。改為操作結束時也更新；以 6 秒呼叫（閒置上限 4 秒）端到端驗證。
+3. **只等 `network_idle` 的 `wait_for` 不碰瀏覽器**，閒置回收器會誤判為沒在使用而關掉 Chrome。`wait_for` 全程標記為忙碌；以「9 秒慢請求 + 7 秒 wait_for + 4 秒閒置上限」端到端驗證。
+
+另有一個測試流程上的教訓：`cargo build` 通過不代表 `cargo test` 能編譯（新增 `StoreDirs.save` 欄位後，舊測試碼編譯失敗而我最初的回歸指令吞掉了空輸出）。回歸腳本改為「每個套件必須印出 `FAILED: none`，缺少結果行也算失敗」。
 
 Phase 6 的失敗全是測試或測試設施的問題，但其中一個值得記錄：uimap 的漂移起初「沒偵測到」，經驗證是測試伺服器用 `Last-Modified`（秒級）而瀏覽器回傳了快取的舊頁面，uimap 對瀏覽器實際看到的內容回報「無漂移」是正確的。已讓測試伺服器送 `Cache-Control: no-store`，並在測試中加上「瀏覽器確實顯示新頁面」的前置斷言。另外 `--deny-url-pattern` / `exclude` 含 `*` 時是對完整 URL 錨定比對（`*/admin/*` 而非 `/admin/*`），已寫入工具說明。
 
@@ -163,6 +178,7 @@ PLAYWRIGHT_DIR=/tmp/pw CHROME_PATH=/tmp/chromium tests/run_all.sh
 
 - 僅在 Linux x64 + Chromium 158 headless 驗證；有頭模式（`--headed`）與其他平台未測。
 - HTTP transport 的多 session 共用 guard / net log 設計上共享狀態，但未做多 session 端到端測試。
+- `--isolate-sessions`：每個 session 一個 Chrome 行程（headless 約 100–200 MB），靠 `--max-sessions` 與閒置回收控制；僅在 Linux x64 + Chromium 158 無頭模式驗證，記憶體數字為估計值，未實測。session 若不正常結束，Chrome 由閒置回收關閉，但 MCP session 物件本身是否過期取決於 rmcp 的 session 管理。
 - `tabs`：由頁面自行開啟的 tab 要等到切換過去才會掛上 network / console / guardrails hook（此前的請求不會被記錄）；HTTP transport 下所有 session 共用同一個「目前 tab」。
 - `wait_for network_idle` 以 500ms 安靜期為準，長時間 polling 的頁面可能永遠不閒置（逾時並列出 pending 請求）。
 - `explore` 只跟 `<a href>` 連結：需要點擊、表單送出或登入才能到達的頁面、純 JS 路由（無 href）的 SPA 頁面不會被發現。逾時：單頁 25 秒、整體 150 秒。

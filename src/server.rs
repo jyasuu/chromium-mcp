@@ -46,6 +46,8 @@ pub struct ServerConfig {
     pub console: Option<Arc<ConsoleLog>>,
     /// Tools to hide from `tools/list` (profile + explicit names).
     pub tools: ToolsConfig,
+    /// Directory for `save_mhtml`; present only when `archive` is enabled.
+    pub save_dir: Option<std::path::PathBuf>,
 }
 
 /// Where the optional stores keep their files.
@@ -54,6 +56,8 @@ pub struct StoreDirs {
     /// If set, explorations are also written to disk here.
     pub explore: Option<std::path::PathBuf>,
     pub uimap: std::path::PathBuf,
+    /// Where `save_mhtml` writes.
+    pub save: std::path::PathBuf,
 }
 
 impl ServerConfig {
@@ -82,6 +86,7 @@ impl ServerConfig {
         let uimap = features
             .has(Feature::Uimap)
             .then(|| Arc::new(UiMapStore::new(dirs.uimap.clone())));
+        let save_dir = features.has(Feature::Archive).then(|| dirs.save.clone());
         Self {
             features,
             max_output_chars,
@@ -92,7 +97,28 @@ impl ServerConfig {
             uimap,
             console,
             tools: ToolsConfig::default(),
+            save_dir,
         }
+    }
+
+    /// A copy for one isolated session: every piece of mutable per-agent state
+    /// (request / console logs, recorder, last exploration, guardrails budget
+    /// and pending approval) is fresh. Only the UI-map directory, which is
+    /// shared knowledge on disk, stays common.
+    pub fn for_session(&self) -> Self {
+        let mut c = self.clone();
+        c.net = self.net.as_ref().map(|_| Arc::new(NetLog::new()));
+        c.console = self.console.as_ref().map(|_| Arc::new(ConsoleLog::new()));
+        c.recorder = self.recorder.as_ref().map(|_| Arc::new(Recorder::new()));
+        c.explore = self
+            .explore
+            .as_ref()
+            .map(|e| Arc::new(ExploreStore::new(e.out_dir.clone())));
+        c.guard = self
+            .guard
+            .as_ref()
+            .map(|g| Arc::new(Guard::new(g.config().clone())));
+        c
     }
 
     pub fn with_tools(mut self, tools: ToolsConfig) -> Self {
@@ -170,6 +196,57 @@ pub struct WebMcpCallParams {
     pub arguments: Option<serde_json::Map<String, serde_json::Value>>,
 }
 
+#[cfg(test)]
+mod session_tests {
+    use super::*;
+
+    #[test]
+    fn for_session_gives_independent_state() {
+        let cfg = ServerConfig::build(
+            Features::from_list(&[Feature::All]),
+            0,
+            GuardConfig { max_steps: 2, ..Default::default() },
+            StoreDirs {
+                explore: None,
+                uimap: std::path::PathBuf::from("x"),
+                save: std::path::PathBuf::from("y"),
+            },
+        );
+        let a = cfg.for_session();
+        let b = cfg.for_session();
+        assert!(!Arc::ptr_eq(a.net.as_ref().unwrap(), b.net.as_ref().unwrap()));
+        assert!(!Arc::ptr_eq(a.console.as_ref().unwrap(), b.console.as_ref().unwrap()));
+        assert!(!Arc::ptr_eq(a.recorder.as_ref().unwrap(), b.recorder.as_ref().unwrap()));
+        assert!(!Arc::ptr_eq(a.explore.as_ref().unwrap(), b.explore.as_ref().unwrap()));
+        assert!(!Arc::ptr_eq(a.guard.as_ref().unwrap(), b.guard.as_ref().unwrap()));
+        // shared knowledge stays shared
+        assert!(Arc::ptr_eq(a.uimap.as_ref().unwrap(), b.uimap.as_ref().unwrap()));
+        // budgets really are separate, and the original is untouched
+        let (ga, gb) = (a.guard.as_ref().unwrap(), b.guard.as_ref().unwrap());
+        ga.begin_action("click", true).unwrap();
+        ga.begin_action("click", true).unwrap();
+        assert!(ga.begin_action("click", true).is_err());
+        assert_eq!(gb.remaining(), Some(2));
+        assert_eq!(cfg.guard.as_ref().unwrap().remaining(), Some(2));
+        // approval given in one session does not unlock the other
+        ga.approve_once();
+        assert!(gb.check_click_label("Delete account").is_err());
+    }
+
+    #[test]
+    fn for_session_keeps_disabled_features_disabled() {
+        let cfg = ServerConfig::build(
+            Features::default(),
+            0,
+            GuardConfig::default(),
+            StoreDirs::default(),
+        );
+        let s = cfg.for_session();
+        assert!(s.net.is_none() && s.console.is_none() && s.recorder.is_none());
+        assert!(s.explore.is_none() && s.guard.is_none() && s.uimap.is_none());
+    }
+}
+
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 pub struct SnapshotParams {
     /// CSS selector limiting the snapshot to one subtree (e.g. "main" or
@@ -233,6 +310,9 @@ pub struct ChromiumServer {
     pub(crate) browser: Arc<BrowserManager>,
     pub(crate) cfg: ServerConfig,
     tool_router: ToolRouter<Self>,
+    /// Present with `--isolate-sessions`: ties the session's browser and slot
+    /// to the lifetime of the (cloned) server.
+    _lease: Option<Arc<crate::session::SessionLease>>,
 }
 
 #[tool_router(router = core_router)]
@@ -251,7 +331,14 @@ impl ChromiumServer {
             browser,
             cfg,
             tool_router,
+            _lease: None,
         }
+    }
+
+    /// Bind this server to an isolated session's lease.
+    pub fn with_lease(mut self, lease: Arc<crate::session::SessionLease>) -> Self {
+        self._lease = Some(lease);
+        self
     }
 
     /// The core tools, plus the tools of every enabled feature. With no
@@ -284,6 +371,9 @@ impl ChromiumServer {
         }
         if features.has(Feature::Tabs) {
             router += Self::tabs_router();
+        }
+        if features.has(Feature::Archive) {
+            router += Self::archive_router();
         }
         for name in tools.profile.hidden(features) {
             router.remove_route(name);
@@ -686,6 +776,6 @@ impl ChromiumServer {
     router = self.tool_router,
     name = "chromium-mcp",
     version = "0.1.0",
-    instructions = "Tools for driving a headless Chrome/Chromium browser via the Chrome DevTools Protocol (chromiumoxide). A single browser tab is shared across calls: call `navigate` first, then use `click`/`type_text`/`get_text`/`get_content`/`eval_js`/`screenshot`/`pdf` against the current page. If the page exposes WebMCP tools, `webmcp_list_tools` shows them and `webmcp_call_tool` runs them; prefer these over clicking when available. If `snapshot` / `click_ref` / `type_ref` / `select_ref` are listed, prefer `snapshot` over `get_content` for exploring a page (much smaller), and act on its refs. If `network_log` is listed it shows which API requests a page or action triggered. If `inspect_locators` is listed it returns the page's controls with recommended Playwright locators (use it to write test scripts), and `get_content_clean` returns slimmed HTML. If `record_start` is listed, actions taken while recording can be exported with `export_playwright_test` as a ready-to-run Playwright spec. If `explore` is listed it crawls the site from a start URL in a separate tab (links only, never submits anything) and returns a compact map; read single pages with `explore_get`. If `uimap_get` is listed, a saved UI map of a page may exist: `navigate` mentions it and warns when the page has drifted from it; save new knowledge with `uimap_save`. If `wait_for` / `console_log` are listed, use `wait_for` instead of guessing sleeps on dynamic pages and `console_log` to see whether an action raised errors. If `tab_new` is listed there can be several tabs: every tool acts on the current one and `tab_list` / `tab_switch` change it (pages that open popups create new tabs); snapshot refs are reset on every switch. If `guardrails_status` is listed, the server enforces limits (allowed origins, step budget, read-only, confirmation of destructive clicks); read its output and stay within them."
+    instructions = "Tools for driving a headless Chrome/Chromium browser via the Chrome DevTools Protocol (chromiumoxide). A single browser tab is shared across calls: call `navigate` first, then use `click`/`type_text`/`get_text`/`get_content`/`eval_js`/`screenshot`/`pdf` against the current page. If the page exposes WebMCP tools, `webmcp_list_tools` shows them and `webmcp_call_tool` runs them; prefer these over clicking when available. If `snapshot` / `click_ref` / `type_ref` / `select_ref` are listed, prefer `snapshot` over `get_content` for exploring a page (much smaller), and act on its refs. If `network_log` is listed it shows which API requests a page or action triggered. If `inspect_locators` is listed it returns the page's controls with recommended Playwright locators (use it to write test scripts), and `get_content_clean` returns slimmed HTML. If `record_start` is listed, actions taken while recording can be exported with `export_playwright_test` as a ready-to-run Playwright spec. If `explore` is listed it crawls the site from a start URL in a separate tab (links only, never submits anything) and returns a compact map; read single pages with `explore_get`. If `uimap_get` is listed, a saved UI map of a page may exist: `navigate` mentions it and warns when the page has drifted from it; save new knowledge with `uimap_save`. If `wait_for` / `console_log` are listed, use `wait_for` instead of guessing sleeps on dynamic pages and `console_log` to see whether an action raised errors. If `tab_new` is listed there can be several tabs: every tool acts on the current one and `tab_list` / `tab_switch` change it (pages that open popups create new tabs); snapshot refs are reset on every switch. If `save_mhtml` is listed it saves the current page as one MHTML file on the server and returns only the path. If `guardrails_status` is listed, the server enforces limits (allowed origins, step budget, read-only, confirmation of destructive clicks); read its output and stay within them."
 )]
 impl ServerHandler for ChromiumServer {}

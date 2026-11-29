@@ -10,7 +10,7 @@ It supports **both** transports from the same binary:
 - `--transport stdio` (default) — for Claude Desktop, Claude Code, etc.
 - `--transport http` — a streamable-HTTP server other MCP clients can connect to over the network
 
-A single Chrome tab is shared across all tool calls (and, in HTTP mode, across all sessions), so you can `navigate`, then `click`/`type_text`/`screenshot` against the same page in follow-up calls.
+A single Chrome tab is shared across all tool calls (and, in HTTP mode, across all sessions unless you opt into `--isolate-sessions`), so you can `navigate`, then `click`/`type_text`/`screenshot` against the same page in follow-up calls.
 
 ## Prerequisites
 
@@ -106,7 +106,7 @@ Everything below is **opt-in**. Without any flag, `chromium-mcp` exposes exactly
 
 | Flag / env | Meaning |
 |---|---|
-| `--enable <list>` / `CHROMIUM_MCP_ENABLE` | Comma-separated feature groups to turn on: `snapshot`, `network`, `guardrails`, `locators`, `record`, `explore`, `uimap`, `observe`, `tabs`, or `all`. |
+| `--enable <list>` / `CHROMIUM_MCP_ENABLE` | Comma-separated feature groups to turn on: `snapshot`, `network`, `guardrails`, `locators`, `record`, `explore`, `uimap`, `observe`, `tabs`, `archive`, or `all`. |
 | `--max-output-chars <N>` / `CHROMIUM_MCP_MAX_OUTPUT_CHARS` | Cap the text returned by `get_content`, `get_text`, `eval_js` (and the default size of `snapshot`). `0` (default) = unlimited. Truncated output says how much was cut and how to narrow the request. |
 
 ### `snapshot` — cheap page exploration
@@ -259,6 +259,30 @@ Unlike a hand-maintained Markdown file, a map checks itself: when `navigate` lan
 
 No existing tool gets a new parameter: every tool acts on the *current* tab. Snapshot refs are discarded on every switch. Tabs opened by the page itself are only hooked into the network / console logs and guardrails once you switch to them, so their very first requests are not logged. A recording is a single-page script; switching tabs while recording leaves a `TODO` comment in the export. With the HTTP transport all sessions share one browser, so "current tab" is shared too.
 
+### `archive` — keep an offline copy of a page
+
+| Tool | Description |
+|---|---|
+| `save_mhtml` | Save the current page (HTML, images, CSS) as **one** `.mhtml` file on the server's disk and return only its path and size. Params: `name` (letters, digits, `-`, `_`), `overwrite` (default false), `max_bytes` (default 50 MB). |
+
+The content is never returned: an MHTML is routinely megabytes. Files go below `--save-dir` (default `<tmp>/chromium-mcp-saves`, requires `--enable archive` to be set), the name cannot contain path characters, nothing is overwritten unless asked, and an oversized archive is refused without leaving a partial file. It does not change the page, so it works in `--read-only` mode and costs no step. With the HTTP transport the file lives on the *server*. There is deliberately no HAR export: the request log has no headers, timing breakdown or bodies, so a "HAR" would look standard while being incomplete.
+
+### HTTP transport: shared browser or isolated sessions
+
+By default every HTTP session shares one browser and one tab, so a client that opens a new session per call still continues on the same page. Everything is shared then: the page, snapshot refs, request / console logs, the recorder and the `--max-steps` budget. That is fine for one agent and wrong for several.
+
+```bash
+./target/release/chromium-mcp --transport http --isolate-sessions [--max-sessions 8] [--session-idle-secs 900]
+```
+
+| Flag / env | Meaning |
+|---|---|
+| `--isolate-sessions` / `CHROMIUM_MCP_ISOLATE_SESSIONS` | Each MCP session gets **its own Chrome** (own cookies, tabs and profile) and its own refs, request / console logs, recorder, last exploration, and guardrails budget and pending approval. UI maps stay shared (they are knowledge on disk). HTTP only. |
+| `--max-sessions` / `CHROMIUM_MCP_MAX_SESSIONS` | Concurrent sessions allowed (default 8); the next one is refused with an error. A session that ends frees its slot. |
+| `--session-idle-secs` / `CHROMIUM_MCP_SESSION_IDLE_SECS` | Close a session's Chrome after this many idle seconds (default 900, `0` = never). It restarts on the next call with a blank page. Idleness is measured from the *end* of the last call and a running call (`explore`, `wait_for`, a long script) is never interrupted. |
+
+A Chrome process per session costs memory (roughly 100-200 MB each, headless), which is why the cap and the idle reaper exist. Browsers are closed when a session ends and on server shutdown (SIGINT). The options only apply together: `--max-sessions` / `--session-idle-secs` without `--isolate-sessions`, or `--isolate-sessions` with stdio, refuse to start.
+
 ### Keeping the tool list small
 
 Tool names, descriptions and parameter schemas are sent to the model on every request. Measured size of `tools/list` with this build:
@@ -274,8 +298,9 @@ Tool names, descriptions and parameter schemas are sent to the model on every re
 | + `locators` | +2 | +1,632 | +408 |
 | + `tabs` | +4 | +1,557 | +389 |
 | + `uimap` | +2 | +1,402 | +350 |
+| + `archive` | +1 | +881 | +220 |
 | + `guardrails` | +2 | +836 | +209 |
-| `--enable all` | 36 | 23,375 | ≈ 5,840 |
+| `--enable all` | 37 | 24,256 | ≈ 6,060 |
 
 So the main lever is simply to enable only what a task needs. Two more switches:
 

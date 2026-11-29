@@ -898,6 +898,9 @@ impl ChromiumServer {
             }
         }
         let timeout = Duration::from_millis(p.timeout_ms.unwrap_or(10_000).clamp(100, 60_000) as u64);
+        // Waiting counts as using the browser even when a poll issues no
+        // browser call (network_idle only): an idle reaper must not close it.
+        let _busy = self.browser.busy_guard();
         let opts = serde_json::json!({
             "text": p.text, "textGone": p.text_gone, "selector": p.selector,
             "state": p.state, "urlContains": p.url_contains,
@@ -1099,5 +1102,48 @@ impl ChromiumServer {
             .await
             .map_err(|e| McpError::invalid_params(format!("{e:#}"), None))?;
         Ok(out)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// archive
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+pub struct SaveMhtmlParams {
+    /// File name without extension (letters, digits, `-`, `_`).
+    pub name: String,
+    /// Replace an existing file of that name. Default: false.
+    pub overwrite: Option<bool>,
+    /// Refuse archives larger than this many bytes. Default: 52428800 (50 MB).
+    pub max_bytes: Option<u64>,
+}
+
+#[tool_router(router = archive_router, vis = "pub(crate)")]
+impl ChromiumServer {
+    #[tool(
+        description = "Save the current page (HTML, images, CSS) as ONE self-contained .mhtml file on the server's disk, below the configured save directory, and return its path and size. Use it to keep an offline copy or attach evidence to a bug report; the content itself is never returned. Refuses to overwrite unless `overwrite` is true."
+    )]
+    async fn save_mhtml(
+        &self,
+        Parameters(p): Parameters<SaveMhtmlParams>,
+    ) -> Result<String, McpError> {
+        let dir = self
+            .cfg
+            .save_dir
+            .as_ref()
+            .ok_or_else(|| McpError::internal_error("archive is not active", None))?;
+        let path = crate::archive::plan_path(dir, &p.name, p.overwrite.unwrap_or(false), |p| p.exists())
+            .map_err(|m| McpError::invalid_params(m, None))?;
+        let url = self.browser.current_url().await.map_err(internal_error)?;
+        let data = self.browser.capture_mhtml().await.map_err(internal_error)?;
+        let max = p
+            .max_bytes
+            .map(|n| n as usize)
+            .unwrap_or(crate::archive::DEFAULT_MAX_BYTES);
+        let n = crate::archive::write_archive(dir, &path, &data, max).map_err(|e| {
+            McpError::invalid_params(format!("{e:#}"), None)
+        })?;
+        Ok(format!("Saved {url} ({n} bytes) to {}", path.display()))
     }
 }

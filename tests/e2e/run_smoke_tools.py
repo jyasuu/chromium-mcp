@@ -20,6 +20,7 @@ FEAT = {
     "uimap": {"uimap_save", "uimap_get"},
     "observe": {"wait_for", "console_log"},
     "tabs": {"tab_new", "tab_list", "tab_switch", "tab_close"},
+    "archive": {"save_mhtml"},
 }
 fails = []
 def check(name, cond, detail=""):

@@ -23,6 +23,51 @@ use crate::guardrails::Guard;
 use crate::network::NetLog;
 use crate::snapshot::RefStore;
 
+static PROFILE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// A temp profile directory name that is unique within this process and
+/// (via pid + time) across processes.
+pub(crate) fn unique_profile_dir() -> std::path::PathBuf {
+    std::env::temp_dir().join(format!(
+        "chromium-mcp-profile-{}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis(),
+        PROFILE_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+    ))
+}
+
+/// Counts operations in flight so an idle reaper never closes a browser that
+/// is in the middle of one (e.g. a long `explore`). When the operation ends the
+/// "last used" time is refreshed too: idleness is measured from the *end* of
+/// the last call, otherwise a call that ran longer than the idle limit would
+/// get its browser closed the instant it finished.
+pub(crate) struct BusyGuard<'a> {
+    busy: &'a std::sync::atomic::AtomicUsize,
+    last_used: &'a std::sync::Mutex<std::time::Instant>,
+}
+
+impl<'a> BusyGuard<'a> {
+    fn new(
+        busy: &'a std::sync::atomic::AtomicUsize,
+        last_used: &'a std::sync::Mutex<std::time::Instant>,
+    ) -> Self {
+        busy.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Self { busy, last_used }
+    }
+}
+
+impl Drop for BusyGuard<'_> {
+    fn drop(&mut self) {
+        // Refresh first, then release: the reaper must never observe "not busy"
+        // together with a stale timestamp.
+        *self.last_used.lock().unwrap_or_else(|e| e.into_inner()) = std::time::Instant::now();
+        self.busy.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 pub(crate) struct Session {
     pub(crate) browser: Browser,
     // Keep the CDP event-loop handler task alive for as long as the browser is.
@@ -49,6 +94,10 @@ pub struct BrowserManager {
     pub(crate) guard: Option<Arc<Guard>>,
     /// Opt-in `observe` feature: console / page-error log.
     pub(crate) console: Option<Arc<ConsoleLog>>,
+    /// When a tool last used the browser (for the idle reaper).
+    last_used: std::sync::Mutex<std::time::Instant>,
+    /// Operations currently running against the browser.
+    busy: std::sync::atomic::AtomicUsize,
 }
 
 impl BrowserManager {
@@ -67,6 +116,8 @@ impl BrowserManager {
             net: None,
             guard: None,
             console: None,
+            last_used: std::sync::Mutex::new(std::time::Instant::now()),
+            busy: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
@@ -90,6 +141,8 @@ impl BrowserManager {
         F: FnOnce(Page) -> Fut,
         Fut: std::future::Future<Output = Result<T>>,
     {
+        self.touch();
+        let _busy = BusyGuard::new(&self.busy, &self.last_used);
         let mut guard = self.session.lock().await;
         if guard.is_none() {
             let mut builder = BrowserConfig::builder();
@@ -105,14 +158,9 @@ impl BrowserManager {
             // a shared/fixed profile dir means every future launch collides
             // with that stale lock and dies immediately. A unique dir per
             // process sidesteps that entirely.
-            let profile_dir = std::env::temp_dir().join(format!(
-                "chromium-mcp-profile-{}-{}",
-                std::process::id(),
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_millis()
-            ));
+            // The sequence number keeps two browsers started in the same
+            // millisecond (e.g. isolated HTTP sessions) from sharing a dir.
+            let profile_dir = unique_profile_dir();
             builder = builder.user_data_dir(&profile_dir);
             for flag in &self.chrome_flags {
                 // chromiumoxide's `arg()` treats a bare string as a switch *key*
@@ -212,6 +260,8 @@ impl BrowserManager {
         F: FnOnce(Page) -> Fut,
         Fut: std::future::Future<Output = Result<T>>,
     {
+        // Busy for the whole job, not just while the tab is being opened.
+        let _busy = BusyGuard::new(&self.busy, &self.last_used);
         // Make sure Chrome is running (launches it on first use).
         self.with_page(|_| async { Ok(()) }).await?;
         let page = {
@@ -434,6 +484,40 @@ impl BrowserManager {
             .await
     }
 
+    /// Mark the browser as in use for as long as the returned guard lives, for
+    /// tools that wait without issuing browser calls (so the idle reaper
+    /// leaves the session alone).
+    pub(crate) fn busy_guard(&self) -> BusyGuard<'_> {
+        self.touch();
+        BusyGuard::new(&self.busy, &self.last_used)
+    }
+
+    fn touch(&self) {
+        *self.last_used.lock().unwrap_or_else(|e| e.into_inner()) = std::time::Instant::now();
+    }
+
+    /// Close the browser if no operation is running and nothing used it for
+    /// `idle`. The next tool call simply starts a fresh browser. Returns
+    /// whether it closed one.
+    pub async fn close_if_idle(&self, idle: std::time::Duration) -> bool {
+        if self.busy.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+            return false;
+        }
+        let idle_for = self.last_used.lock().unwrap_or_else(|e| e.into_inner()).elapsed();
+        if idle_for < idle {
+            return false;
+        }
+        if self.session.lock().await.is_none() {
+            return false;
+        }
+        // Re-check: a call may have started while we waited for the lock.
+        if self.busy.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+            return false;
+        }
+        let _ = self.close().await;
+        true
+    }
+
     pub async fn close(&self) -> Result<()> {
         self.refs.lock().await.reset();
         let mut guard = self.session.lock().await;
@@ -444,5 +528,36 @@ impl BrowserManager {
             let _ = std::fs::remove_dir_all(&session.profile_dir);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod busy_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn guard_counts_and_refreshes_last_used_on_drop() {
+        let busy = AtomicUsize::new(0);
+        let old = Instant::now() - Duration::from_secs(60);
+        let last = Mutex::new(old);
+        {
+            let _a = BusyGuard::new(&busy, &last);
+            let _b = BusyGuard::new(&busy, &last);
+            assert_eq!(busy.load(Ordering::SeqCst), 2);
+            // still stale while running: the reaper relies on `busy` instead
+            assert!(last.lock().unwrap().elapsed() >= Duration::from_secs(59));
+        }
+        assert_eq!(busy.load(Ordering::SeqCst), 0);
+        // a long call that just finished is NOT considered idle
+        assert!(last.lock().unwrap().elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn profile_dirs_never_repeat_even_in_the_same_millisecond() {
+        let dirs: std::collections::HashSet<_> = (0..1000).map(|_| unique_profile_dir()).collect();
+        assert_eq!(dirs.len(), 1000);
     }
 }

@@ -12,6 +12,6 @@ python3 tests/e2e/run_profiles.py | grep -E "FAIL|FAILED|size"
 if [ -z "$CHROME_PATH" ]; then
   echo "CHROME_PATH not set: skipping browser e2e suites"; exit 0
 fi
-for t in snapshot network guardrails locators record explore uimap observe tabs; do
+for t in snapshot network guardrails locators record explore uimap observe tabs archive http; do
   echo "== e2e: $t"; python3 tests/e2e/run_$t.py | grep -E "FAIL|FAILED"
 done

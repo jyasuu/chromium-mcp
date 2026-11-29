@@ -1,3 +1,4 @@
+mod archive;
 mod browser;
 mod console;
 mod explore;
@@ -9,6 +10,7 @@ mod output;
 mod record;
 mod server;
 mod server_features;
+mod session;
 mod sitemap;
 mod snapshot;
 mod snapshot_actions;
@@ -120,6 +122,29 @@ struct Args {
     #[arg(long, env = "CHROMIUM_MCP_HIDE_TOOLS", value_delimiter = ',')]
     hide_tools: Vec<String>,
 
+    /// [http] Give every MCP session its own Chrome (own cookies, tabs, logs,
+    /// recorder and step budget) instead of sharing one browser and tab.
+    /// Costs one Chrome process per session; see --max-sessions and
+    /// --session-idle-secs. Only for `--transport http`.
+    #[arg(long, env = "CHROMIUM_MCP_ISOLATE_SESSIONS")]
+    isolate_sessions: bool,
+
+    /// [isolate] Maximum concurrent sessions; further ones are refused.
+    #[arg(long, env = "CHROMIUM_MCP_MAX_SESSIONS")]
+    max_sessions: Option<usize>,
+
+    /// [isolate] Close a session's Chrome after this many idle seconds (it
+    /// restarts on the next call; never closed while a call is running).
+    /// 0 = never. Default 900.
+    #[arg(long, env = "CHROMIUM_MCP_SESSION_IDLE_SECS")]
+    session_idle_secs: Option<u64>,
+
+    /// [archive] Directory `save_mhtml` writes to. Default: a
+    /// `chromium-mcp-saves` folder in the system temp directory. Requires
+    /// `--enable archive`.
+    #[arg(long, env = "CHROMIUM_MCP_SAVE_DIR")]
+    save_dir: Option<std::path::PathBuf>,
+
     /// Cap the text returned by `get_content` / `get_text` / `eval_js` (and the
     /// default size of `snapshot`) to this many characters. 0 = unlimited.
     #[arg(long, env = "CHROMIUM_MCP_MAX_OUTPUT_CHARS", default_value_t = 0)]
@@ -140,6 +165,12 @@ async fn main() -> anyhow::Result<()> {
         .init();
 
     let headless = !args.headed;
+    if args.isolate_sessions && !matches!(args.transport, Transport::Http) {
+        anyhow::bail!("--isolate-sessions only applies to `--transport http`");
+    }
+    if !args.isolate_sessions && (args.max_sessions.is_some() || args.session_idle_secs.is_some()) {
+        anyhow::bail!("--max-sessions / --session-idle-secs have no effect without `--isolate-sessions`");
+    }
     let features = Features::from_list(&args.enable);
     let guard_cfg = GuardConfig {
         allow_origins: args.allow_origin.clone(),
@@ -167,7 +198,14 @@ async fn main() -> anyhow::Result<()> {
     if args.uimap_dir.is_some() && !features.has(Feature::Uimap) {
         anyhow::bail!("--uimap-dir has no effect unless you add `--enable uimap`");
     }
+    if args.save_dir.is_some() && !features.has(Feature::Archive) {
+        anyhow::bail!("--save-dir has no effect unless you add `--enable archive`");
+    }
     let dirs = StoreDirs {
+        save: args
+            .save_dir
+            .clone()
+            .unwrap_or_else(|| std::env::temp_dir().join("chromium-mcp-saves")),
         explore: args.explore_dir.clone(),
         uimap: args
             .uimap_dir
@@ -196,7 +234,13 @@ async fn main() -> anyhow::Result<()> {
 
     match args.transport {
         Transport::Stdio => run_stdio(headless, args.chrome_path, cfg).await,
-        Transport::Http => run_http(headless, args.addr, args.chrome_path, cfg).await,
+        Transport::Http => {
+            let iso = args.isolate_sessions.then(|| Isolation {
+                max_sessions: args.max_sessions.unwrap_or(8),
+                idle: std::time::Duration::from_secs(args.session_idle_secs.unwrap_or(900)),
+            });
+            run_http(headless, args.addr, args.chrome_path, cfg, iso).await
+        }
     }
 }
 
@@ -225,32 +269,71 @@ async fn run_stdio(
     Ok(())
 }
 
+/// Settings of `--isolate-sessions`.
+struct Isolation {
+    max_sessions: usize,
+    idle: std::time::Duration,
+}
+
 async fn run_http(
     headless: bool,
     addr: SocketAddr,
     chrome_path: Option<String>,
     cfg: ServerConfig,
+    isolation: Option<Isolation>,
 ) -> anyhow::Result<()> {
-    // One browser shared by every HTTP session, so `navigate` in one call
-    // and `click`/`screenshot` in the next operate on the same tab.
-    let browser = Arc::new(cfg.make_browser(headless, chrome_path));
-    let browser_for_shutdown = browser.clone();
+    // Default: one browser shared by every HTTP session, so `navigate` in one
+    // call and `click`/`screenshot` in the next operate on the same tab even
+    // if the client opens a new session per call.
+    let shared = isolation
+        .is_none()
+        .then(|| Arc::new(cfg.make_browser(headless, chrome_path.clone())));
+    let shared_for_shutdown = shared.clone();
+    let slots = isolation
+        .as_ref()
+        .map(|i| session::SessionSlots::new(i.max_sessions));
+    let slots_for_shutdown = slots.clone();
 
     let service = StreamableHttpService::new(
-        move || Ok(ChromiumServer::with_shared_browser(browser.clone(), cfg.clone())),
+        move || match (&shared, &isolation, &slots) {
+            (Some(browser), _, _) => Ok(ChromiumServer::with_shared_browser(browser.clone(), cfg.clone())),
+            (None, Some(iso), Some(slots)) => {
+                let slot = slots.try_acquire().ok_or_else(|| {
+                    std::io::Error::other(format!(
+                        "session limit reached ({} concurrent sessions); close one or raise --max-sessions",
+                        slots.max()
+                    ))
+                })?;
+                let session_cfg = cfg.for_session();
+                let browser = Arc::new(session_cfg.make_browser(headless, chrome_path.clone()));
+                session::spawn_reaper(Arc::downgrade(&browser), iso.idle);
+                let lease = session::SessionLease::new(slots, slot, browser.clone());
+                tracing::info!("new isolated session ({} of {})", slots.in_use(), slots.max());
+                Ok(ChromiumServer::with_shared_browser(browser, session_cfg).with_lease(lease))
+            }
+            _ => Err(std::io::Error::other("invalid server state")),
+        },
         LocalSessionManager::default().into(),
         Default::default(),
     );
 
     let router = axum::Router::new().nest_service("/mcp", service);
     let listener = tokio::net::TcpListener::bind(addr).await?;
-    tracing::info!("chromium-mcp listening on http://{addr}/mcp (headless={headless})");
+    tracing::info!(
+        "chromium-mcp listening on http://{addr}/mcp (headless={headless}, {})",
+        if slots_for_shutdown.is_some() { "isolated sessions" } else { "shared browser" }
+    );
 
     axum::serve(listener, router)
         .with_graceful_shutdown(async {
             let _ = tokio::signal::ctrl_c().await;
         })
         .await?;
-    let _ = browser_for_shutdown.close().await;
+    if let Some(b) = shared_for_shutdown {
+        let _ = b.close().await;
+    }
+    if let Some(s) = slots_for_shutdown {
+        s.close_all().await;
+    }
     Ok(())
 }
