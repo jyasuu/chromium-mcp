@@ -237,4 +237,115 @@ try:
 finally:
     m.close()
 
+# ---- 7. review fixes: popup fence, explore file_write, config paths,
+# risky pre-approval, boundary completeness, allow-origin validation
+refuses("allow-origin with port in host form fails",
+        ["--enable", "guardrails", "--allow-origin", "app.test:8080"], "--allow-origin")
+refuses("allow-origin with path fails",
+        ["--enable", "guardrails", "--allow-origin", "https://app.test/x"], "--allow-origin")
+
+m = Mcp(["--enable", "guardrails,tabs", "--allow-origin", "127.0.0.1"], env=CH)
+try:
+    m.call("navigate", url=BASE + "/index.html")
+    HITS.clear()
+    script = r"""(async () => {
+      const out = {};
+      out.openEvil = window.open('http://localhost:8123/index.html?from=popup') === null ? 'null' : 'opened';
+      const a = document.createElement('a');
+      a.href = 'http://localhost:8123/index.html?from=blank'; a.target = '_blank';
+      a.textContent = 'x'; document.body.appendChild(a); a.click();
+      const w2 = window.open('http://127.0.0.1:8123/index.html?from=popup-ok');
+      out.openSame = w2 === null ? 'null' : 'opened';
+      await new Promise(r => setTimeout(r, 1200));
+      if (w2) { try { w2.eval("fetch('http://localhost:8123/api/products?from=popup-fetch')"); } catch (e) {} }
+      await new Promise(r => setTimeout(r, 800));
+      return out;
+    })()"""
+    err, t = m.call("eval_js", script=script)
+    r = json.loads(t) if not err else {}
+    check("popup: window.open off-list blocked", r.get("openEvil") == "null", t)
+    check("popup: window.open allowed host opens", r.get("openSame") == "opened", t)
+    check("popup: nothing reached the other host",
+          not [h for h in HITS if "localhost" in h or "from=popup'" in h or "from=blank" in h or "popup-fetch" in h],
+          str(HITS))
+    # risky approval cannot be obtained in advance
+    err, t = m.call("guardrails_confirm", note="test")
+    check("risky: no pre-approval", "Nothing is waiting" in t, t)
+finally:
+    m.close()
+
+# explore writes files: deny file_write blocks it, read-only skips saving
+policy2 = os.path.join(TMP, "policy2.json")
+open(policy2, "w").write(json.dumps({"deny": ["file_write"]}))
+explore_dir = os.path.join(TMP, "explore-out")
+m = Mcp(["--enable", "explore,guardrails", "--action-policy", policy2,
+         "--explore-dir", explore_dir], env=CH)
+try:
+    err, t = m.call("explore", start_url=BASE + "/index.html", max_pages=2)
+    check("explore blocked by deny file_write", err and "file_write" in t, t)
+    check("explore wrote nothing", not os.path.exists(explore_dir), explore_dir)
+finally:
+    m.close()
+
+# project config: wrong-typed safe keys ignored (server starts),
+# headed from project config can be overridden by --headed=false
+proj2 = os.path.join(TMP, "proj2"); os.makedirs(proj2)
+open(os.path.join(proj2, "chromium-mcp.json"), "w").write(
+    json.dumps({"headed": "yes", "max-output-chars": "big"}))
+m = Mcp([], env=CH, binary=BIN, cwd=proj2)
+try:
+    err, t = m.call("navigate", url=BASE + "/index.html")
+    check("project config wrong-typed safe keys ignored", not err, t)
+finally:
+    m.close()
+open(os.path.join(proj2, "chromium-mcp.json"), "w").write(json.dumps({"headed": True}))
+m = Mcp(["--headed=false"], env=CH, binary=BIN, cwd=proj2)
+try:
+    err, t = m.call("navigate", url=BASE + "/index.html")
+    check("--headed=false overrides project config", not err, t)
+finally:
+    m.close()
+
+# trusted config relative paths resolve against the config dir, not cwd:
+# home config points at policy.json next to itself; a decoy in cwd must
+# not be loaded.
+home2 = os.path.join(TMP, "home2"); os.makedirs(os.path.join(home2, ".chromium-mcp"))
+open(os.path.join(home2, ".chromium-mcp", "config.json"), "w").write(json.dumps({
+    "enable": ["guardrails"], "action-policy": "policy.json"}))
+open(os.path.join(home2, ".chromium-mcp", "policy.json"), "w").write(
+    json.dumps({"deny": ["eval"]}))
+open(os.path.join(proj2, "policy.json"), "w").write(json.dumps({"deny": ["click"]}))
+open(os.path.join(proj2, "chromium-mcp.json"), "w").write(json.dumps({}))
+m = Mcp([], env={**CH, "HOME": home2}, binary=BIN, cwd=proj2)
+try:
+    m.call("navigate", url=BASE + "/index.html")
+    err, t = m.call("eval_js", script="1+1")
+    check("trusted config relative policy path resolves to config dir",
+          err and "eval" in t, t)
+finally:
+    m.close()
+
+# boundary completeness: uimap list, include_network tail, export
+m = Mcp(["--enable", "all", "--content-boundaries"], env=CH)
+try:
+    m.call("navigate", url=BASE + "/index.html")
+    err, t = m.call("uimap_get")
+    check("uimap_get list wrapped", "CHROMIUM_MCP_PAGE_CONTENT" in t, t[:300])
+    err, snap = m.call("snapshot", interactive_only=True)
+    mm = re.search(r"\[(e\d+)\][^\n]*Checkout|Checkout[^\n]*\[(e\d+)\]", snap)
+    ref = (mm.group(1) or mm.group(2)) if mm else None
+    if ref:
+        err, t = m.call("click_ref", ref=ref, include_network=True)
+        check("include_network tail wrapped",
+              "Network triggered" not in t or t.count("CHROMIUM_MCP_PAGE_CONTENT") >= 1, t[:400])
+    m.call("record_start")
+    m.call("navigate", url=BASE + "/index.html")
+    err, t = m.call("export_playwright_test")
+    check("export_playwright_test wrapped", "CHROMIUM_MCP_PAGE_CONTENT" in t, t[:300])
+    err, t = m.call("network_log")
+    check("network_log origin unknown (history)",
+          "origin=unknown" in t, t[:300])
+finally:
+    m.close()
+
 print("\nFAILED:", fails if fails else "none"); sys.exit(1 if fails else 0)

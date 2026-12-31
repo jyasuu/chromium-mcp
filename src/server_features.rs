@@ -116,7 +116,11 @@ impl ChromiumServer {
         if entries.is_empty() {
             format!("{out}\nNetwork: no XHR/fetch requests triggered")
         } else {
-            format!("{out}\nNetwork triggered by this action:\n{}", format_entries(&entries, total, 200))
+            let section = self.bound_source(
+                format_entries(&entries, total, 200),
+                None,
+            );
+            format!("{out}\nNetwork triggered by this action:\n{section}")
         }
     }
 }
@@ -148,13 +152,14 @@ impl ChromiumServer {
         if p.clear.unwrap_or(false) {
             net.clear();
         }
-        Ok(self
-            .bound(apply_budget(
+        Ok(self.bound_source(
+            apply_budget(
                 out,
                 self.cfg.max_output_chars,
                 "Lower `limit`, or filter with `url_contains`.",
-            ))
-            .await)
+            ),
+            None,
+        ))
     }
 
     #[tool(
@@ -194,9 +199,10 @@ impl ChromiumServer {
             body
         };
         let out = format!("{}\n{}", crate::snapshot::UNTRUSTED_BANNER, text);
-        Ok(self
-            .bound(apply_budget(out, max.max(1), "Raise `max_chars` to read more."))
-            .await)
+        Ok(self.bound_source(
+            apply_budget(out, max.max(1), "Raise `max_chars` to read more."),
+            None,
+        ))
     }
 }
 
@@ -234,9 +240,18 @@ impl ChromiumServer {
                 "Approved one use of {what}. Repeat it now (within 60 seconds)."
             ));
         }
-        tracing::info!(note = %p.note, "guardrails: risky action approved once");
-        g.approve_once();
-        Ok("Approved one risky action. Repeat the click now.".to_string())
+        match g.approve_risky() {
+            Some(label) => {
+                tracing::info!(note = %p.note, label = %label, "guardrails: risky click approved once");
+                Ok(format!(
+                    "Approved one risky click: \"{label}\". Repeat it now (within 60 seconds)."
+                ))
+            }
+            None => Ok(
+                "Nothing is waiting for approval: no `--confirm-actions` request and no blocked risky click. Approvals cannot be obtained in advance."
+                    .to_string(),
+            ),
+        }
     }
 }
 
@@ -540,10 +555,13 @@ impl ChromiumServer {
             .recorder
             .as_ref()
             .ok_or_else(|| McpError::internal_error("recorder is not active", None))?;
-        Ok(apply_budget(
-            r.export(p.name.as_deref()),
-            self.cfg.max_output_chars,
-            "Record fewer steps per script.",
+        Ok(self.bound_source(
+            apply_budget(
+                r.export(p.name.as_deref()),
+                self.cfg.max_output_chars,
+                "Record fewer steps per script.",
+            ),
+            None,
         ))
     }
 }
@@ -607,20 +625,25 @@ impl ChromiumServer {
         };
         let map = self.browser.explore(opts).await.map_err(internal_error)?;
         let mut out = crate::sitemap::render_index(&map);
-        if let Some(dir) = &store.out_dir {
+        let read_only = self
+            .cfg
+            .guard
+            .as_ref()
+            .map(|g| g.config().read_only)
+            .unwrap_or(false);
+        if read_only && store.out_dir.is_some() {
+            out.push_str("\n(not saved: --read-only)");
+        } else if let Some(dir) = &store.out_dir {
             match crate::explore::write_to_disk(&map, dir) {
                 Ok(()) => out.push_str(&format!("\nSaved to {}", dir.display())),
                 Err(e) => out.push_str(&format!("\n(could not write {}: {e})", dir.display())),
             }
         }
         store.set(map);
-        let out = self
-            .bound(apply_budget(
-                out,
-                self.cfg.max_output_chars,
-                "Lower `max_pages`.",
-            ))
-            .await;
+        let out = self.bound_source(
+            apply_budget(out, self.cfg.max_output_chars, "Lower `max_pages`."),
+            None,
+        );
         Ok(Self::with_steps(out, remaining))
     }
 
@@ -645,13 +668,14 @@ impl ChromiumServer {
                 .ok_or_else(none)?
                 .map_err(|m| McpError::invalid_params(m, None))?,
         };
-        Ok(self
-            .bound(apply_budget(
+        Ok(self.bound_source(
+            apply_budget(
                 out,
                 self.cfg.max_output_chars,
                 "Read a single page with `page`.",
-            ))
-            .await)
+            ),
+            None,
+        ))
     }
 }
 
@@ -806,13 +830,19 @@ impl ChromiumServer {
         let Some(name) = p.name else {
             let all = store.list();
             if all.is_empty() {
-                return Ok(format!("(no ui-maps saved in {})", store.dir().display()));
+                return Ok(self.bound_source(
+                    format!("(no ui-maps saved in {})", store.dir().display()),
+                    None,
+                ));
             }
             let lines: Vec<String> = all
                 .iter()
                 .map(|e| format!("{} — {} (saved {}, {} controls)", e.name, e.url, fmt_date(e.saved_at), e.controls.len()))
                 .collect();
-            return Ok(format!("{}\n{}", crate::snapshot::UNTRUSTED_BANNER, lines.join("\n")));
+            return Ok(self.bound_source(
+                format!("{}\n{}", crate::snapshot::UNTRUSTED_BANNER, lines.join("\n")),
+                None,
+            ));
         };
         let entry = store
             .load(&name)
@@ -831,13 +861,14 @@ impl ChromiumServer {
                 ));
             }
         }
-        Ok(self
-            .bound(apply_budget(
+        Ok(self.bound_source(
+            apply_budget(
                 out,
                 self.cfg.max_output_chars,
                 "Use `check: false` or save smaller maps.",
-            ))
-            .await)
+            ),
+            Some(&entry.url),
+        ))
     }
 }
 
@@ -1035,13 +1066,14 @@ impl ChromiumServer {
         if p.clear.unwrap_or(false) {
             log.clear();
         }
-        Ok(self
-            .bound(apply_budget(
+        Ok(self.bound_source(
+            apply_budget(
                 out,
                 self.cfg.max_output_chars,
                 "Lower `limit` or filter with `contains`.",
-            ))
-            .await)
+            ),
+            None,
+        ))
     }
 }
 

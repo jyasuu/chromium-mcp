@@ -53,7 +53,16 @@ struct Args {
 
     /// Run Chrome with a visible window instead of headless. Mostly useful
     /// for local debugging; headless is what you want on a server.
-    #[arg(long, default_value_t = false)]
+    /// `--headed=false` (or CHROMIUM_MCP_HEADED=false) overrides a config
+    /// file that turns it on.
+    #[arg(
+        long,
+        env = "CHROMIUM_MCP_HEADED",
+        num_args = 0..=1,
+        default_value_t = false,
+        default_missing_value = "true",
+        value_parser = clap::value_parser!(bool)
+    )]
     headed: bool,
 
     /// Path to Chrome/Chromium binary. If omitted, auto-detects by looking
@@ -213,7 +222,7 @@ async fn main() -> anyhow::Result<()> {
     if !discovered.sources.is_empty() {
         tracing::info!("config: {}", discovered.sources.join("; "));
     }
-    apply_config(&mut args, &matches, &discovered.values).map_err(anyhow::Error::msg)?;
+    apply_config(&mut args, &matches, &discovered).map_err(anyhow::Error::msg)?;
 
     let headless = !args.headed;
     if args.isolate_sessions && !matches!(args.transport, Transport::Http) {
@@ -321,8 +330,18 @@ async fn main() -> anyhow::Result<()> {
 fn apply_config(
     args: &mut Args,
     matches: &clap::ArgMatches,
-    values: &serde_json::Map<String, serde_json::Value>,
+    discovered: &config::Discovered,
 ) -> Result<(), String> {
+    let values = &discovered.values;
+    // Relative paths from a trusted config resolve against that file's
+    // directory, never the cwd: a repository must not be able to swap in
+    // its own policy.json / chrome binary by name.
+    let resolve_path = |p: std::path::PathBuf| -> std::path::PathBuf {
+        match (&discovered.trusted_dir, p.is_absolute()) {
+            (Some(dir), false) => dir.join(p),
+            _ => p,
+        }
+    };
     use clap::parser::ValueSource;
     let from_config = |id: &str| {
         matches!(
@@ -355,7 +374,7 @@ fn apply_config(
     set!("headed", "headed", config::get_bool, headed);
     if from_config("chrome_path") {
         if let Some(v) = config::get_string(values, "chrome-path")? {
-            args.chrome_path = Some(v);
+            args.chrome_path = Some(resolve_path(std::path::PathBuf::from(v)).display().to_string());
         }
     }
     if from_config("enable") {
@@ -385,7 +404,7 @@ fn apply_config(
     set!("risky_word", "risky-word", config::get_string_list, risky_word);
     if from_config("action_policy") {
         if let Some(v) = config::get_path(values, "action-policy")? {
-            args.action_policy = Some(v);
+            args.action_policy = Some(resolve_path(v));
         }
     }
     set!(
@@ -402,12 +421,12 @@ fn apply_config(
     );
     if from_config("explore_dir") {
         if let Some(v) = config::get_path(values, "explore-dir")? {
-            args.explore_dir = Some(v);
+            args.explore_dir = Some(resolve_path(v));
         }
     }
     if from_config("uimap_dir") {
         if let Some(v) = config::get_path(values, "uimap-dir")? {
-            args.uimap_dir = Some(v);
+            args.uimap_dir = Some(resolve_path(v));
         }
     }
     if from_config("tools") {
@@ -436,7 +455,7 @@ fn apply_config(
     }
     if from_config("save_dir") {
         if let Some(v) = config::get_path(values, "save-dir")? {
-            args.save_dir = Some(v);
+            args.save_dir = Some(resolve_path(v));
         }
     }
     set!(

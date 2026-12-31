@@ -69,15 +69,12 @@ impl Drop for BusyGuard<'_> {
 }
 
 pub(crate) struct Session {
-    pub(crate) browser: Browser,
+    pub(crate) browser: Arc<Mutex<Browser>>,
     // Keep the CDP event-loop handler task alive for as long as the browser is.
     _handler_task: JoinHandle<()>,
     /// The "current" tab: every tool acts on this page.
     pub(crate) page: Page,
     profile_dir: std::path::PathBuf,
-    /// Target ids of pages the optional features (network log, console log,
-    /// guardrails) are already attached to.
-    pub(crate) attached: std::collections::HashSet<String>,
 }
 
 pub struct BrowserManager {
@@ -98,6 +95,36 @@ pub struct BrowserManager {
     last_used: std::sync::Mutex<std::time::Instant>,
     /// Operations currently running against the browser.
     busy: std::sync::atomic::AtomicUsize,
+    /// Target ids of pages the optional features (network log, console log,
+    /// guardrails) are already attached to. Shared with the popup watcher
+    /// task so a page is never attached twice.
+    pub(crate) attached: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+}
+
+/// Attach optional-feature hooks to `page` once per target id.
+async fn attach_hooks_to(
+    attached: &Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+    net: Option<Arc<NetLog>>,
+    console: Option<Arc<ConsoleLog>>,
+    guard: Option<Arc<Guard>>,
+    page: &Page,
+) -> Result<()> {
+    {
+        let mut set = attached.lock().unwrap_or_else(|e| e.into_inner());
+        if !set.insert(page.target_id().inner().clone()) {
+            return Ok(());
+        }
+    }
+    if let Some(net) = &net {
+        crate::network::attach(page, net.clone()).await?;
+    }
+    if let Some(console) = &console {
+        crate::console::attach(page, console.clone()).await?;
+    }
+    if let Some(guard) = &guard {
+        crate::guardrails::attach(page, guard.clone()).await?;
+    }
+    Ok(())
 }
 
 impl BrowserManager {
@@ -118,6 +145,7 @@ impl BrowserManager {
             console: None,
             last_used: std::sync::Mutex::new(std::time::Instant::now()),
             busy: std::sync::atomic::AtomicUsize::new(0),
+            attached: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
         }
     }
 
@@ -205,21 +233,34 @@ impl BrowserManager {
             // Opt-in features hook into the page before its first navigation
             // so no request or document load is missed.
             self.attach_hooks(&page).await?;
-            let mut attached = std::collections::HashSet::new();
-            attached.insert(page.target_id().inner().clone());
+            // Watch for pages the site itself opens (window.open,
+            // target=_blank): attach the same hooks as soon as the target
+            // appears, not only when the agent switches to the tab. The
+            // guard script additionally blocks off-list window.open/_blank
+            // navigations in the opener, covering the first request.
+            let browser = Arc::new(Mutex::new(browser));
+            self.spawn_popup_watcher(browser.clone()).await;
 
             *guard = Some(Session {
                 browser,
                 _handler_task,
                 page,
                 profile_dir,
-                attached,
             });
         }
 
         let page = guard.as_ref().unwrap().page.clone();
         drop(guard);
         f(page).await
+    }
+
+    /// The shared browser handle (session must exist).
+    pub(crate) async fn browser_arc(&self) -> Result<Arc<Mutex<Browser>>> {
+        let guard = self.session.lock().await;
+        guard
+            .as_ref()
+            .map(|s| s.browser.clone())
+            .ok_or_else(|| anyhow!("browser session is not available"))
     }
 
     pub async fn navigate(&self, url: &str) -> Result<String> {
@@ -237,18 +278,72 @@ impl BrowserManager {
     }
 
     /// Attach the enabled optional features (request log, console log,
-    /// navigation guardrails) to `page`.
+    /// navigation guardrails) to `page`. Idempotent per target: the popup
+    /// watcher and explicit tab handling may both try.
     pub(crate) async fn attach_hooks(&self, page: &Page) -> Result<()> {
-        if let Some(net) = &self.net {
-            crate::network::attach(page, net.clone()).await?;
+        attach_hooks_to(
+            &self.attached,
+            self.net.clone(),
+            self.console.clone(),
+            self.guard.clone(),
+            page,
+        )
+        .await
+    }
+
+    /// Spawn the task that attaches hooks to pages the site opens itself.
+    async fn spawn_popup_watcher(&self, browser: Arc<Mutex<Browser>>) {
+        if self.net.is_none() && self.console.is_none() && self.guard.is_none() {
+            return;
         }
-        if let Some(console) = &self.console {
-            crate::console::attach(page, console.clone()).await?;
-        }
-        if let Some(guard) = &self.guard {
-            crate::guardrails::attach(page, guard.clone()).await?;
-        }
-        Ok(())
+        use chromiumoxide::cdp::browser_protocol::target::EventTargetCreated;
+        let mut events = match browser.lock().await.event_listener::<EventTargetCreated>().await {
+            Ok(e) => e,
+            Err(e) => {
+                tracing::warn!("popup watcher unavailable: {e}");
+                return;
+            }
+        };
+        let attached = self.attached.clone();
+        let net = self.net.clone();
+        let console = self.console.clone();
+        let guard = self.guard.clone();
+        tokio::spawn(async move {
+            while let Some(ev) = events.next().await {
+                if ev.target_info.r#type != "page" {
+                    continue;
+                }
+                let target_id = ev.target_info.target_id.clone();
+                // The target exists before its session/page is ready;
+                // retry briefly instead of giving up on the popup.
+                let mut page = None;
+                for _ in 0..50 {
+                    match browser.lock().await.get_page(target_id.clone()).await {
+                        Ok(p) => {
+                            page = Some(p);
+                            break;
+                        }
+                        Err(_) => tokio::time::sleep(std::time::Duration::from_millis(100)).await,
+                    }
+                }
+                match page.ok_or_else(|| anyhow!("page not ready")) {
+                    Ok(page) => {
+                        if let Err(e) = attach_hooks_to(
+                            &attached,
+                            net.clone(),
+                            console.clone(),
+                            guard.clone(),
+                            &page,
+                        )
+                        .await
+                        {
+                            tracing::warn!("popup watcher could not attach hooks: {e}");
+                        }
+                    }
+                    Err(e) => tracing::warn!("popup watcher could not get page: {e}"),
+                }
+            }
+        });
     }
 
     /// Run `f` on a brand-new tab of the same browser, then close it. The
@@ -264,15 +359,20 @@ impl BrowserManager {
         let _busy = BusyGuard::new(&self.busy, &self.last_used);
         // Make sure Chrome is running (launches it on first use).
         self.with_page(|_| async { Ok(()) }).await?;
-        let page = {
-            let guard = self.session.lock().await;
-            let session = guard
-                .as_ref()
-                .ok_or_else(|| anyhow!("browser session is not available"))?;
-            session.browser.new_page("about:blank").await?
-        };
-        if let Some(g) = &self.guard {
-            crate::guardrails::attach(&page, g.clone()).await?;
+        let browser = self.browser_arc().await?;
+        let page = browser.lock().await.new_page("about:blank").await?;
+        // Claim the target so the popup watcher does not attach twice;
+        // only guardrails hook into the explore tab (its requests should
+        // not pollute the network/console logs).
+        let claimed = self
+            .attached
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(page.target_id().inner().clone());
+        if claimed {
+            if let Some(g) = &self.guard {
+                crate::guardrails::attach(&page, g.clone()).await?;
+            }
         }
         let result = f(page.clone()).await;
         let _ = page.close().await;
@@ -530,10 +630,14 @@ impl BrowserManager {
 
     pub async fn close(&self) -> Result<()> {
         self.refs.lock().await.reset();
+        self.attached
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         let mut guard = self.session.lock().await;
         if let Some(mut session) = guard.take() {
-            let _ = session.browser.close().await;
-            let _ = session.browser.wait().await;
+            let _ = session.browser.lock().await.close().await;
+            let _ = session.browser.lock().await.wait().await;
             // Best-effort cleanup; a locked/in-use file here isn't fatal.
             let _ = std::fs::remove_dir_all(&session.profile_dir);
         }

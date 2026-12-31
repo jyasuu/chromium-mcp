@@ -61,6 +61,9 @@ pub struct Discovered {
     pub values: Map<String, Value>,
     pub warnings: Vec<String>,
     pub sources: Vec<String>,
+    /// Directory of the trusted config file that contributed values, if
+    /// any. Relative paths in trusted config resolve against it.
+    pub trusted_dir: Option<PathBuf>,
 }
 
 /// Load and merge config files. `explicit` replaces discovery; otherwise the
@@ -74,10 +77,12 @@ pub fn discover(
         values: Map::new(),
         warnings: Vec::new(),
         sources: Vec::new(),
+        trusted_dir: None,
     };
     if let Some(path) = explicit {
         let values = load_trusted(path)?;
         out.sources.push(format!("{} (trusted, --config)", path.display()));
+        out.trusted_dir = path.parent().map(|d| d.to_path_buf());
         out.values = values;
         return Ok(out);
     }
@@ -114,6 +119,7 @@ pub fn discover(
         if path.is_file() {
             let values = load_trusted(&path)?;
             out.sources.push(format!("{} (trusted)", path.display()));
+            out.trusted_dir = path.parent().map(|d| d.to_path_buf());
             out.values.extend(values);
         }
     }
@@ -144,12 +150,19 @@ fn load_json_object(path: &Path) -> Result<Map<String, Value>, String> {
         .ok_or_else(|| format!("{}: config must be a JSON object", path.display()))
 }
 
-/// Split a project config into (honoured safe keys, ignored keys).
+/// Split a project config into (honoured safe keys, ignored keys). Safe
+/// keys with the wrong type are ignored too: an untrusted file must not
+/// be able to stop the server from starting.
 pub fn filter_project(obj: Map<String, Value>) -> (Map<String, Value>, Vec<String>) {
     let mut kept = Map::new();
     let mut ignored = Vec::new();
     for (k, v) in obj {
-        if PROJECT_SAFE_KEYS.contains(&k.as_str()) {
+        let type_ok = match k.as_str() {
+            "headed" => v.is_boolean(),
+            "max-output-chars" => v.as_u64().is_some(),
+            _ => false,
+        };
+        if PROJECT_SAFE_KEYS.contains(&k.as_str()) && type_ok {
             kept.insert(k, v);
         } else {
             ignored.push(k);
@@ -242,6 +255,16 @@ mod tests {
             .as_object()
             .unwrap()
             .clone()
+    }
+
+    #[test]
+    fn project_filter_ignores_wrong_typed_safe_keys() {
+        // An untrusted project file must not stop the server starting.
+        let (kept, ignored) = filter_project(obj(
+            r#"{"headed":"yes","max-output-chars":"big"}"#,
+        ));
+        assert!(kept.is_empty());
+        assert_eq!(ignored, vec!["headed", "max-output-chars"]);
     }
 
     #[test]

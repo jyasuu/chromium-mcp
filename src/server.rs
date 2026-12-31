@@ -247,8 +247,10 @@ mod session_tests {
         assert_eq!(gb.remaining(), Some(2));
         assert_eq!(cfg.guard.as_ref().unwrap().remaining(), Some(2));
         // approval given in one session does not unlock the other
-        ga.approve_once();
+        assert!(ga.check_click_label("Delete account").is_err());
+        assert!(ga.approve_risky().is_some());
         assert!(gb.check_click_label("Delete account").is_err());
+        assert!(ga.check_click_label("Delete account").is_ok());
     }
 
     #[test]
@@ -455,6 +457,17 @@ impl ChromiumServer {
                     .unwrap_or_default();
                 b.wrap(text, &url)
             }
+        }
+    }
+
+    /// Like [`Self::bound`] for content whose source is not the current
+    /// page (history logs, saved maps, crawl results): label it with the
+    /// given source URL, or `unknown` when there is no single source —
+    /// never with the current page's origin.
+    pub(crate) fn bound_source(&self, text: String, source_url: Option<&str>) -> String {
+        match &self.cfg.content_boundary {
+            None => text,
+            Some(b) => b.wrap(text, source_url.unwrap_or("")),
         }
     }
 

@@ -22,7 +22,7 @@
 //! [`Guard`] is plain state with no CDP dependency, so every rule is unit
 //! tested. [`attach`] adds the network-level enforcement.
 
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -139,7 +139,9 @@ pub const POLICY_TOOLS: &[&str] = &[
 /// directly in a policy).
 pub fn categories_of(tool: &str) -> &'static [&'static str] {
     match tool {
-        "navigate" | "explore" => &["navigate"],
+        "navigate" => &["navigate"],
+        // explore also writes its index to --explore-dir when configured
+        "explore" => &["navigate", "file_write"],
         "click" | "click_ref" => &["click"],
         "type_text" | "type_ref" | "select_ref" => &["fill"],
         "eval_js" => &["eval"],
@@ -298,6 +300,9 @@ impl GuardConfig {
 
     /// Startup validation of the policy lists.
     pub fn validate(&self) -> Result<(), String> {
+        for entry in &self.allow_origins {
+            validate_origin_entry(entry)?;
+        }
         validate_policy_entries(&self.confirm_actions, "--confirm-actions")?;
         // Requiring confirmation for the confirmation tool itself could never
         // be satisfied: the approval is granted inside that very tool.
@@ -328,7 +333,10 @@ struct PendingConfirm {
 pub struct Guard {
     cfg: GuardConfig,
     used: AtomicUsize,
-    approved_once: AtomicBool,
+    /// Latest risky click that was blocked, awaiting `guardrails_confirm`.
+    pending_risky: Mutex<Option<(String, Instant)>>,
+    /// Single-use approval for that exact label, with expiry.
+    approved_risky: Mutex<Option<(String, Instant)>>,
     blocked: Mutex<Vec<String>>,
     blocked_total: AtomicUsize,
     /// Latest action waiting for `guardrails_confirm` (only one at a time;
@@ -343,7 +351,8 @@ impl Guard {
         Self {
             cfg,
             used: AtomicUsize::new(0),
-            approved_once: AtomicBool::new(false),
+            pending_risky: Mutex::new(None),
+            approved_risky: Mutex::new(None),
             blocked: Mutex::new(Vec::new()),
             blocked_total: AtomicUsize::new(0),
             pending_confirm: Mutex::new(None),
@@ -375,15 +384,15 @@ impl Guard {
         if raw == "about:blank" {
             return Ok(());
         }
-        if !document
-            && (raw.starts_with("data:") || raw.starts_with("blob:") || raw.starts_with("about:"))
-        {
-            return Ok(());
-        }
         for pat in &self.cfg.deny_url_patterns {
             if url_pattern_matches(pat, raw) {
                 return Err(format!("URL blocked by --deny-url-pattern `{pat}`: {raw}"));
             }
+        }
+        if !document
+            && (raw.starts_with("data:") || raw.starts_with("blob:") || raw.starts_with("about:"))
+        {
+            return Ok(());
         }
         if self.cfg.allow_origins.is_empty() {
             return Ok(());
@@ -433,12 +442,18 @@ impl Guard {
     /// `guardrails_confirm` can approve for exactly one repeat of the same
     /// tool. Policy refusals cost no step budget (the action never ran),
     /// like `--read-only` refusals.
-    pub fn check_policy(&self, tool: &str) -> Result<(), String> {
+    /// Action-policy denial only (no confirmation state touched).
+    pub fn check_denial(&self, tool: &str) -> Result<(), String> {
         if let Some(p) = &self.cfg.action_policy {
             if let Some(msg) = p.denial(tool) {
                 return Err(msg);
             }
         }
+        Ok(())
+    }
+
+    pub fn check_policy(&self, tool: &str) -> Result<(), String> {
+        self.check_denial(tool)?;
         let Some(matched) = self
             .cfg
             .confirm_actions
@@ -507,12 +522,21 @@ impl Guard {
     /// (`None` = unlimited) or an error when the budget is spent or the
     /// action is not allowed in read-only mode.
     pub fn begin_action(&self, tool: &str, mutating: bool) -> Result<Option<usize>, String> {
-        self.check_policy(tool)?;
+        // Denial, read-only and budget are checked before the confirmation
+        // gate so a refusal there does not burn a granted approval.
+        self.check_denial(tool)?;
         if mutating && self.cfg.read_only {
             return Err(format!(
                 "`{tool}` is disabled: the server runs with --read-only (navigation and reading tools still work)"
             ));
         }
+        if self.cfg.max_steps > 0 && self.used.load(Ordering::SeqCst) >= self.cfg.max_steps {
+            return Err(format!(
+                "step budget exhausted ({} of {} actions used); stop exploring and report what you found",
+                self.cfg.max_steps, self.cfg.max_steps
+            ));
+        }
+        self.check_policy(tool)?;
         if self.cfg.max_steps == 0 {
             return Ok(None);
         }
@@ -547,26 +571,54 @@ impl Guard {
             .find(|w| !w.is_empty() && l.contains(w.as_str()))
     }
 
-    /// Refuse a click on a risky-looking element unless a single-use approval
-    /// is pending (which this call then consumes).
+    /// Refuse a click on a risky-looking element unless a single-use
+    /// approval for that exact label is pending (consumed by this call).
+    /// A blocked click is remembered so `guardrails_confirm` can approve
+    /// that specific click — approvals cannot be obtained in advance.
     pub fn check_click_label(&self, label: &str) -> Result<(), String> {
         match self.risky_match(label) {
             None => Ok(()),
             Some(word) => {
-                if self.approved_once.swap(false, Ordering::SeqCst) {
-                    Ok(())
-                } else {
-                    Err(format!(
-                        "blocked: \"{}\" looks destructive (matched `{word}`). If this is intended, call `guardrails_confirm` and then repeat the click.",
-                        label.trim()
-                    ))
+                let label = label.trim().to_string();
+                {
+                    let mut approved = self
+                        .approved_risky
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if let Some((approved_label, expires)) = approved.as_ref() {
+                        if *approved_label == label && Instant::now() < *expires {
+                            *approved = None;
+                            return Ok(());
+                        }
+                        if Instant::now() >= *expires {
+                            *approved = None;
+                        }
+                    }
                 }
+                *self.pending_risky.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some((label.clone(), Instant::now() + CONFIRM_TTL));
+                Err(format!(
+                    "blocked: \"{label}\" looks destructive (matched `{word}`). If this is intended, call `guardrails_confirm` within {} seconds and then repeat the click.",
+                    CONFIRM_TTL.as_secs()
+                ))
             }
         }
     }
 
-    pub fn approve_once(&self) {
-        self.approved_once.store(true, Ordering::SeqCst);
+    /// Approve the currently blocked risky click, if any and not expired.
+    /// Returns its label. With nothing blocked, approves nothing.
+    pub fn approve_risky(&self) -> Option<String> {
+        let (label, expires) = self
+            .pending_risky
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()?;
+        if Instant::now() >= expires {
+            return None;
+        }
+        *self.approved_risky.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some((label.clone(), Instant::now() + CONFIRM_TTL));
+        Some(label)
     }
 
     pub fn status_text(&self) -> String {
@@ -653,6 +705,47 @@ pub fn url_pattern_matches(pattern: &str, url: &str) -> bool {
         }
     }
     true
+}
+
+/// Reject `--allow-origin` entries that could never match (or would match
+/// more than they look like): a typo in a safety list must fail loudly.
+pub fn validate_origin_entry(entry: &str) -> Result<(), String> {
+    let e = entry.trim();
+    let bad = |why: &str| {
+        Err(format!(
+            "--allow-origin `{entry}`: {why}. Forms: `https://app.test` (exact origin),              `app.test` (host, any scheme/port), `*.app.test` (domain + subdomains)."
+        ))
+    };
+    if e.is_empty() {
+        return bad("empty entry");
+    }
+    if e.contains("://") {
+        let u = Url::parse(e).map_err(|_| bad("not a valid URL").unwrap_err())?;
+        if !matches!(u.scheme(), "http" | "https" | "ws" | "wss") {
+            return bad("scheme must be http/https/ws/wss");
+        }
+        if u.host_str().is_none() {
+            return bad("missing host");
+        }
+        if u.path() != "/" && !u.path().is_empty() {
+            return bad("path is not part of an origin and would be ignored");
+        }
+        if u.query().is_some() || u.fragment().is_some() {
+            return bad("query/fragment are not part of an origin");
+        }
+        return Ok(());
+    }
+    let host = e.strip_prefix("*.").unwrap_or(e);
+    if host.contains(':') {
+        return bad("host form cannot carry a port (use the exact-origin form)");
+    }
+    if host.contains('/') || host.contains('*') || host.contains(char::is_whitespace) {
+        return bad("not a host name");
+    }
+    if host.is_empty() || host.starts_with('.') || host.ends_with('.') || host.contains("..") {
+        return bad("not a host name");
+    }
+    Ok(())
 }
 
 fn origin_entry_matches(entry: &str, url: &Url) -> bool {
@@ -761,8 +854,8 @@ const GUARD_SCRIPT_TEMPLATE: &str = r#"(() => {
     };
     const allowed = raw => {
       let u; try { u = new URL(raw, BASE); } catch { return false; }
-      if (['data:', 'blob:', 'about:'].includes(u.protocol)) return true;
       for (const p of DENY) if (pat(p, u.href)) return false;
+      if (['data:', 'blob:', 'about:'].includes(u.protocol)) return true;
       if (!ALLOW.length) return true;
       if (!['http:', 'https:', 'ws:', 'wss:'].includes(u.protocol)) return false;
       return ALLOW.some(e => entryMatches(e, u));
@@ -839,6 +932,54 @@ const GUARD_SCRIPT_TEMPLATE: &str = r#"(() => {
     if (G.Worker) lock(G, 'Worker', wrapWorkerCtor(G.Worker));
     if (G.SharedWorker) lock(G, 'SharedWorker', wrapWorkerCtor(G.SharedWorker));
 
+    if (typeof window !== 'undefined') {
+      // Popup navigations: the new tab gets hooks from the target
+      // watcher, but its first request can race that attach, so block
+      // off-list window.open / target=_blank navigations in the opener.
+      const nativeOpen = window.open.bind(window);
+      lock(window, 'open', function (url, ...rest) {
+        if (url && !allowed(url)) return null;
+        return nativeOpen(url, ...rest);
+      });
+      const guardBlank = e => {
+        const a = e.target && e.target.closest ? e.target.closest('a[target], form[target]') : null;
+        if (!a) return;
+        const target = (a.getAttribute('target') || '').toLowerCase();
+        if (target !== '_blank' && target !== '_new') return;
+        const dest = a.href || a.action;
+        if (dest && !allowed(dest)) { e.preventDefault(); e.stopPropagation(); }
+      };
+      document.addEventListener('click', guardBlank, true);
+      document.addEventListener('submit', guardBlank, true);
+      // preconnect/dns-prefetch produce no Fetch-visible request; drop
+      // off-list ones (best-effort: the browser may already have acted
+      // on links present in the initial HTML before this runs).
+      const sweepLinks = root => {
+        if (!root.querySelectorAll) return;
+        root.querySelectorAll('link[rel~="preconnect"], link[rel~="dns-prefetch"]').forEach(l => {
+          if (l.href && !allowed(l.href)) l.remove();
+        });
+      };
+      sweepLinks(document);
+      const observer = new MutationObserver(muts => {
+        for (const m of muts) for (const n of m.addedNodes) {
+          if (n.nodeType === 1) {
+            if (n.matches && n.matches('link[rel~="preconnect"], link[rel~="dns-prefetch"]')
+                && n.href && !allowed(n.href)) n.remove();
+            else sweepLinks(n);
+          }
+        }
+      });
+      // At document start documentElement may not exist yet.
+      if (document.documentElement) {
+        observer.observe(document.documentElement, { childList: true, subtree: true });
+      } else {
+        document.addEventListener('DOMContentLoaded', () => {
+          sweepLinks(document);
+          observer.observe(document.documentElement, { childList: true, subtree: true });
+        }, { once: true });
+      }
+    }
     if (typeof window === 'undefined') {
       // Inside a worker: restore relative-URL resolution against the
       // original script URL (the wrapper blob would otherwise be the base).
@@ -860,41 +1001,17 @@ const GUARD_SCRIPT_TEMPLATE: &str = r#"(() => {
         });
       }
     }
+    return allowed;
   };
 
-  __guardPrelude(ALLOW, DENY, location.href);
+  const allowed = __guardPrelude(ALLOW, DENY, location.href);
 
   if (navigator.sendBeacon) {
     const nativeBeacon = navigator.sendBeacon.bind(navigator);
-    const pat = (p, url) => !p.includes('*') ? url.includes(p)
-      : new RegExp('^' + p.split('*').map(s => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('.*') + '$').test(url);
     try {
       Object.defineProperty(Navigator.prototype, 'sendBeacon', {
         value: function (url, data) {
-          let u; try { u = new URL(url, location.href); } catch { return false; }
-          if (!['data:', 'blob:', 'about:'].includes(u.protocol)) {
-            for (const p of DENY) if (pat(p, u.href)) return false;
-            if (ALLOW.length) {
-              if (!['http:', 'https:', 'ws:', 'wss:'].includes(u.protocol)) return false;
-              const host = u.hostname.toLowerCase();
-              const ok = ALLOW.some(entry => {
-                entry = entry.trim();
-                if (entry.includes('://')) {
-                  let e; try { e = new URL(entry); } catch { return false; }
-                  const norm = x => [x.protocol === 'ws:' ? 'http:' : x.protocol === 'wss:' ? 'https:' : x.protocol,
-                                     x.hostname.toLowerCase(),
-                                     x.port || (x.protocol === 'https:' || x.protocol === 'wss:' ? '443' : '80')].join('|');
-                  return norm(e) === norm(u);
-                }
-                if (entry.startsWith('*.')) {
-                  const base = entry.slice(2).toLowerCase();
-                  return host === base || host.endsWith('.' + base);
-                }
-                return host === entry.toLowerCase();
-              });
-              if (!ok) return false;
-            }
-          }
+          if (!allowed(url)) return false;
           return nativeBeacon(url, data);
         },
         writable: false, configurable: false,
@@ -942,30 +1059,36 @@ pub async fn attach(page: &Page, guard: Arc<Guard>) -> Result<()> {
     let page = page.clone();
     tokio::spawn(async move {
         while let Some(ev) = paused.next().await {
-            let id = ev.request_id.clone();
-            let url = ev.request.url.clone();
-            let is_document = matches!(
-                ev.resource_type,
-                chromiumoxide::cdp::browser_protocol::network::ResourceType::Document
-            );
-            let verdict = if is_document {
-                guard.check_url(&url)
-            } else {
-                guard.check_request_url(&url)
-            };
-            let res = match verdict {
-                Ok(()) => page.execute(ContinueRequestParams::new(id)).await.map(|_| ()),
-                Err(reason) => {
-                    tracing::warn!("guardrails blocked request: {reason}");
-                    guard.note_blocked(&url);
-                    page.execute(FailRequestParams::new(id, ErrorReason::Aborted))
-                        .await
-                        .map(|_| ())
+            // Answer each paused request in its own task: awaiting them
+            // one by one would serialise every request on the page.
+            let page = page.clone();
+            let guard = guard.clone();
+            tokio::spawn(async move {
+                let id = ev.request_id.clone();
+                let url = ev.request.url.clone();
+                let is_document = matches!(
+                    ev.resource_type,
+                    chromiumoxide::cdp::browser_protocol::network::ResourceType::Document
+                );
+                let verdict = if is_document {
+                    guard.check_url(&url)
+                } else {
+                    guard.check_request_url(&url)
+                };
+                let res = match verdict {
+                    Ok(()) => page.execute(ContinueRequestParams::new(id)).await.map(|_| ()),
+                    Err(reason) => {
+                        tracing::warn!("guardrails blocked request: {reason}");
+                        guard.note_blocked(&url);
+                        page.execute(FailRequestParams::new(id, ErrorReason::Aborted))
+                            .await
+                            .map(|_| ())
+                    }
+                };
+                if let Err(e) = res {
+                    tracing::warn!("guardrails could not answer paused request {url}: {e}");
                 }
-            };
-            if let Err(e) = res {
-                tracing::warn!("guardrails could not answer paused request {url}: {e}");
-            }
+            });
         }
     });
     Ok(())
@@ -1090,16 +1213,21 @@ mod tests {
     fn risky_click_needs_one_shot_confirmation() {
         let g = guard(|_| {});
         assert!(g.check_click_label("Next").is_ok());
+        // no pre-approval: nothing blocked, nothing to approve
+        assert!(g.approve_risky().is_none());
         let e = g.check_click_label("Delete account").unwrap_err();
         assert!(e.contains("guardrails_confirm"));
-        g.approve_once();
+        assert_eq!(g.approve_risky().as_deref(), Some("Delete account"));
+        // approval is bound to that label, not to any risky click
+        assert!(g.check_click_label("Log out").is_err());
         assert!(g.check_click_label("Delete account").is_ok());
         // consumed: the next risky click is blocked again
         assert!(g.check_click_label("Delete account").is_err());
-        // approval is not consumed by harmless clicks
-        g.approve_once();
-        assert!(g.check_click_label("Next").is_ok());
-        assert!(g.check_click_label("Log out").is_ok());
+        // approval expires
+        assert!(g.approve_risky().is_some());
+        g.approved_risky.lock().unwrap().as_mut().unwrap().1 =
+            Instant::now() - Duration::from_secs(1);
+        assert!(g.check_click_label("Delete account").is_err());
     }
 
     #[test]
@@ -1322,6 +1450,75 @@ mod tests {
         let s = g.status_text();
         assert!(s.contains("blocked requests: 3"), "{s}");
         assert_eq!(s.matches("https://evil.test/a").count(), 1, "{s}");
+    }
+
+    #[test]
+    fn allow_origin_entries_are_validated() {
+        for ok in [
+            "https://app.test",
+            "https://app.test:8443",
+            "wss://app.test",
+            "app.test",
+            "*.corp.test",
+            "127.0.0.1",
+        ] {
+            assert!(validate_origin_entry(ok).is_ok(), "{ok}");
+        }
+        for bad in [
+            "",
+            "app.test:8080",
+            "*.test:8080",
+            "https://app.test/some/path",
+            "https://app.test/?x=1",
+            "ftp://app.test",
+            "https://",
+            "app test",
+            "*.app.test/path",
+            ".app.test",
+        ] {
+            assert!(validate_origin_entry(bad).is_err(), "{bad}");
+        }
+        let c = GuardConfig {
+            allow_origins: vec!["app.test:8080".into()],
+            ..Default::default()
+        };
+        assert!(c.validate().is_err());
+    }
+
+    #[test]
+    fn deny_patterns_apply_to_inline_schemes() {
+        let g = guard(|c| c.deny_url_patterns = vec!["blob:".into(), "data:text".into()]);
+        assert!(g.check_request_url("blob:https://app.test/1234").is_err());
+        assert!(g.check_request_url("data:text/html,hi").is_err());
+        assert!(g.check_request_url("data:image/png;base64,AAAA").is_ok());
+    }
+
+    #[test]
+    fn confirm_approval_not_burned_by_read_only_or_budget() {
+        // read-only refusal happens before the approval is consumed
+        let g = guard(|c| {
+            c.read_only = true;
+            c.confirm_actions = vec!["eval".into()];
+        });
+        assert!(g.begin_action("eval_js", true).is_err()); // read-only, no pending created
+        // budget exhaustion likewise
+        let g = guard(|c| {
+            c.max_steps = 1;
+            c.confirm_actions = vec!["click".into()];
+        });
+        assert!(g.begin_action("navigate", false).is_ok());
+        let e = g.begin_action("click", true).unwrap_err();
+        assert!(e.contains("budget exhausted"), "{e}");
+        // no confirmation was requested/consumed for the refused call
+        assert!(g.approve_pending().is_none());
+    }
+
+    #[test]
+    fn explore_is_file_write_category() {
+        let p = ActionPolicy::parse_json(r#"{"deny":["file_write"]}"#, "test").unwrap();
+        let g = guard(|c| c.action_policy = Some(p));
+        assert!(g.check_policy("explore").is_err());
+        assert!(g.check_policy("explore_get").is_ok());
     }
 
     #[test]

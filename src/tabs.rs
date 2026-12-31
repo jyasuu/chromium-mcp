@@ -59,10 +59,16 @@ impl BrowserManager {
 
     pub async fn tab_list(&self) -> Result<Vec<TabInfo>> {
         self.ensure_session().await?;
-        let (pages, current) = {
+        let browser = self.browser_arc().await?;
+        let pages = browser.lock().await.pages().await?;
+        let current = {
             let g = self.session.lock().await;
-            let s = g.as_ref().ok_or_else(|| anyhow!("browser session is not available"))?;
-            (s.browser.pages().await?, s.page.target_id().inner().clone())
+            g.as_ref()
+                .ok_or_else(|| anyhow!("browser session is not available"))?
+                .page
+                .target_id()
+                .inner()
+                .clone()
         };
         let mut out = Vec::new();
         for p in pages {
@@ -80,16 +86,12 @@ impl BrowserManager {
     /// caller is responsible for policy checks).
     pub async fn tab_new(&self, url: Option<&str>) -> Result<TabInfo> {
         self.ensure_session().await?;
-        let page = {
-            let g = self.session.lock().await;
-            let s = g.as_ref().ok_or_else(|| anyhow!("browser session is not available"))?;
-            s.browser.new_page("about:blank").await?
-        };
+        let browser = self.browser_arc().await?;
+        let page = browser.lock().await.new_page("about:blank").await?;
         self.attach_hooks(&page).await?;
         {
             let mut g = self.session.lock().await;
             if let Some(s) = g.as_mut() {
-                s.attached.insert(page.target_id().inner().clone());
                 s.page = page.clone();
             }
         }
@@ -107,31 +109,20 @@ impl BrowserManager {
 
     pub async fn tab_switch(&self, wanted: &str) -> Result<TabInfo> {
         self.ensure_session().await?;
-        let pages = {
-            let g = self.session.lock().await;
-            let s = g.as_ref().ok_or_else(|| anyhow!("browser session is not available"))?;
-            s.browser.pages().await?
-        };
+        let browser = self.browser_arc().await?;
+        let pages = browser.lock().await.pages().await?;
         let ids: Vec<String> = pages.iter().map(short_id).collect();
         let id = resolve_id(&ids, wanted).map_err(|e| anyhow!(e))?.clone();
         let page = pages
             .into_iter()
             .find(|p| short_id(p) == id)
             .ok_or_else(|| anyhow!("tab disappeared"))?;
-        // Popups opened by the page have no hooks yet.
-        let needs_hooks = {
-            let g = self.session.lock().await;
-            g.as_ref()
-                .map(|s| !s.attached.contains(page.target_id().inner()))
-                .unwrap_or(false)
-        };
-        if needs_hooks {
-            self.attach_hooks(&page).await?;
-        }
+        // Popups opened by the page are attached by the watcher; this is
+        // a no-op if it already ran.
+        self.attach_hooks(&page).await?;
         {
             let mut g = self.session.lock().await;
             if let Some(s) = g.as_mut() {
-                s.attached.insert(page.target_id().inner().clone());
                 s.page = page.clone();
             }
         }
@@ -151,10 +142,16 @@ impl BrowserManager {
     /// blank tab is opened so the browser stays usable.
     pub async fn tab_close(&self, wanted: Option<&str>) -> Result<String> {
         self.ensure_session().await?;
-        let (pages, current) = {
+        let browser = self.browser_arc().await?;
+        let pages = browser.lock().await.pages().await?;
+        let current = {
             let g = self.session.lock().await;
-            let s = g.as_ref().ok_or_else(|| anyhow!("browser session is not available"))?;
-            (s.browser.pages().await?, s.page.target_id().inner().clone())
+            g.as_ref()
+                .ok_or_else(|| anyhow!("browser session is not available"))?
+                .page
+                .target_id()
+                .inner()
+                .clone()
         };
         let ids: Vec<String> = pages.iter().map(short_id).collect();
         let target_id = match wanted {
