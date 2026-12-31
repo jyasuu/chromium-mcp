@@ -699,101 +699,224 @@ fn origin_entry_matches(entry: &str, url: &Url) -> bool {
 /// WebRTC is disabled outright (its ICE/STUN traffic never passes through
 /// request interception), and service-worker registration is refused
 /// (a service worker's fetches run on its own target, outside this page's
-/// interception; dedicated/shared workers are covered by it). The wrappers are installed non-configurable so
-/// page script cannot simply restore the originals; this is still
-/// best-effort — a page that can run arbitrary script (e.g. via an allowed
-/// `eval_js`) is inside the trust boundary. Deny the `eval` category in
-/// `--action-policy` for the strictest fence.
+/// interception).
+///
+/// Workers get the same treatment: `Worker`/`SharedWorker` are wrapped so
+/// the worker script runs behind a guard prelude (its own WebSocket/
+/// EventSource wrappers) before the original script loads via
+/// `importScripts` (classic) or dynamic `import` (module). Without this,
+/// a worker's WebSocket would bypass the fence entirely — `Fetch` cannot
+/// pause a WebSocket handshake and the page guard script does not run
+/// inside workers. If the page CSP forbids `blob:` workers the wrapped
+/// worker fails to start (fail-closed) instead of running unguarded.
+///
+/// The wrappers are installed non-configurable so page script cannot
+/// simply restore the originals; this is still best-effort — a page that
+/// can run arbitrary script (e.g. via an allowed `eval_js`) is inside the
+/// trust boundary. Deny the `eval` category in `--action-policy` for the
+/// strictest fence.
 pub fn guard_script(cfg: &GuardConfig) -> String {
     let allow = serde_json::to_string(&cfg.allow_origins).unwrap_or_else(|_| "[]".into());
     let deny = serde_json::to_string(&cfg.deny_url_patterns).unwrap_or_else(|_| "[]".into());
-    format!(
-        r#"(() => {{
-  const ALLOW = {allow}, DENY = {deny};
-  const pat = (p, url) => {{
-    if (!p.includes('*')) return url.includes(p);
-    const parts = p.split('*'); let pos = 0;
-    for (let i = 0; i < parts.length; i++) {{
-      const part = parts[i]; if (!part) continue;
-      if (i === 0) {{ if (!url.startsWith(part)) return false; pos = part.length; }}
-      else if (i === parts.length - 1) return url.length >= pos + part.length && url.endsWith(part);
-      else {{ const idx = url.indexOf(part, pos); if (idx < 0) return false; pos = idx + part.length; }}
-    }}
-    return true;
-  }};
-  const entryMatches = (entry, u) => {{
-    entry = entry.trim();
-    const host = u.hostname.toLowerCase();
-    if (entry.includes('://')) {{
-      let e; try {{ e = new URL(entry); }} catch {{ return false; }}
-      const norm = x => [x.protocol === 'ws:' ? 'http:' : x.protocol === 'wss:' ? 'https:' : x.protocol,
-                         x.hostname.toLowerCase(),
-                         x.port || (x.protocol === 'https:' || x.protocol === 'wss:' ? '443' : '80')].join('|');
-      return norm(e) === norm(u);
-    }}
-    if (entry.startsWith('*.')) {{
-      const base = entry.slice(2).toLowerCase();
-      return host === base || host.endsWith('.' + base);
-    }}
-    return host === entry.toLowerCase();
-  }};
-  const allowed = raw => {{
-    let u; try {{ u = new URL(raw, location.href); }} catch {{ return false; }}
-    if (['data:', 'blob:', 'about:'].includes(u.protocol)) return true;
-    for (const p of DENY) if (pat(p, u.href)) return false;
-    if (!ALLOW.length) return true;
-    if (!['http:', 'https:', 'ws:', 'wss:'].includes(u.protocol)) return false;
-    return ALLOW.some(e => entryMatches(e, u));
-  }};
-  const blocked = what => new DOMException(
-    'blocked by chromium-mcp guardrails (--allow-origin/--deny-url-pattern): ' + what, 'SecurityError');
-  const lock = (obj, key, value) => {{
-    try {{ Object.defineProperty(obj, key, {{ value, writable: false, configurable: false }}); }}
-    catch {{ try {{ obj[key] = value; }} catch {{}} }}
-  }};
-  const NativeWS = window.WebSocket;
-  if (NativeWS) {{
-    const GuardedWS = function (url, protocols) {{
-      if (!allowed(url)) throw blocked('WebSocket ' + url);
-      return protocols !== undefined ? new NativeWS(url, protocols) : new NativeWS(url);
-    }};
-    GuardedWS.prototype = NativeWS.prototype;
-    for (const k of ['CONNECTING', 'OPEN', 'CLOSING', 'CLOSED']) GuardedWS[k] = NativeWS[k];
-    lock(window, 'WebSocket', GuardedWS);
-  }}
-  const NativeES = window.EventSource;
-  if (NativeES) {{
-    const GuardedES = function (url, init) {{
-      if (!allowed(url)) throw blocked('EventSource ' + url);
-      return new NativeES(url, init);
-    }};
-    GuardedES.prototype = NativeES.prototype;
-    for (const k of ['CONNECTING', 'OPEN', 'CLOSED']) GuardedES[k] = NativeES[k];
-    lock(window, 'EventSource', GuardedES);
-  }}
-  if (navigator.sendBeacon) {{
+    GUARD_SCRIPT_TEMPLATE
+        .replace("__ALLOW__", &allow)
+        .replace("__DENY__", &deny)
+}
+
+/// Page guard script. `__ALLOW__`/`__DENY__` are replaced with JSON arrays.
+/// `__guardPrelude` is a self-contained function: its source is serialised
+/// into wrapped worker scripts, where it installs the same wrappers in the
+/// worker global (and re-wraps nested workers). It must not reference
+/// anything outside itself.
+const GUARD_SCRIPT_TEMPLATE: &str = r#"(() => {
+  const ALLOW = __ALLOW__, DENY = __DENY__;
+
+  const __guardPrelude = function __guardPrelude(ALLOW, DENY, BASE) {
+    const pat = (p, url) => {
+      if (!p.includes('*')) return url.includes(p);
+      const parts = p.split('*'); let pos = 0;
+      for (let i = 0; i < parts.length; i++) {
+        const part = parts[i]; if (!part) continue;
+        if (i === 0) { if (!url.startsWith(part)) return false; pos = part.length; }
+        else if (i === parts.length - 1) return url.length >= pos + part.length && url.endsWith(part);
+        else { const idx = url.indexOf(part, pos); if (idx < 0) return false; pos = idx + part.length; }
+      }
+      return true;
+    };
+    const entryMatches = (entry, u) => {
+      entry = entry.trim();
+      const host = u.hostname.toLowerCase();
+      if (entry.includes('://')) {
+        let e; try { e = new URL(entry); } catch { return false; }
+        const norm = x => [x.protocol === 'ws:' ? 'http:' : x.protocol === 'wss:' ? 'https:' : x.protocol,
+                           x.hostname.toLowerCase(),
+                           x.port || (x.protocol === 'https:' || x.protocol === 'wss:' ? '443' : '80')].join('|');
+        return norm(e) === norm(u);
+      }
+      if (entry.startsWith('*.')) {
+        const base = entry.slice(2).toLowerCase();
+        return host === base || host.endsWith('.' + base);
+      }
+      return host === entry.toLowerCase();
+    };
+    const allowed = raw => {
+      let u; try { u = new URL(raw, BASE); } catch { return false; }
+      if (['data:', 'blob:', 'about:'].includes(u.protocol)) return true;
+      for (const p of DENY) if (pat(p, u.href)) return false;
+      if (!ALLOW.length) return true;
+      if (!['http:', 'https:', 'ws:', 'wss:'].includes(u.protocol)) return false;
+      return ALLOW.some(e => entryMatches(e, u));
+    };
+    const blocked = what => new DOMException(
+      'blocked by chromium-mcp guardrails (--allow-origin/--deny-url-pattern): ' + what, 'SecurityError');
+    const lock = (obj, key, value) => {
+      try { Object.defineProperty(obj, key, { value, writable: false, configurable: false }); }
+      catch { try { obj[key] = value; } catch {} }
+    };
+    const G = typeof window !== 'undefined' ? window : self;
+    const NativeWS = G.WebSocket;
+    if (NativeWS) {
+      const GuardedWS = function (url, protocols) {
+        if (!allowed(url)) throw blocked('WebSocket ' + url);
+        return protocols !== undefined ? new NativeWS(url, protocols) : new NativeWS(url);
+      };
+      GuardedWS.prototype = NativeWS.prototype;
+      for (const k of ['CONNECTING', 'OPEN', 'CLOSING', 'CLOSED']) GuardedWS[k] = NativeWS[k];
+      lock(G, 'WebSocket', GuardedWS);
+    }
+    const NativeES = G.EventSource;
+    if (NativeES) {
+      const GuardedES = function (url, init) {
+        if (!allowed(url)) throw blocked('EventSource ' + url);
+        return new NativeES(url, init);
+      };
+      GuardedES.prototype = NativeES.prototype;
+      for (const k of ['CONNECTING', 'OPEN', 'CLOSED']) GuardedES[k] = NativeES[k];
+      lock(G, 'EventSource', GuardedES);
+    }
+    const NoRTC = function () { throw blocked('WebRTC is disabled while --allow-origin/--deny-url-pattern is set'); };
+    lock(G, 'RTCPeerConnection', NoRTC);
+    lock(G, 'webkitRTCPeerConnection', NoRTC);
+
+    // Wrap Worker/SharedWorker so the guard prelude runs inside every
+    // worker before its own script. The wrapper is a blob: script; the
+    // original loads via importScripts (classic) or dynamic import
+    // (module). Relative URLs in the original worker would resolve
+    // against the blob, so fetch/XHR/importScripts are shimmed back to
+    // the original script URL (BASE) when running inside a worker.
+    const preludeSrc = __guardPrelude.toString();
+    const wrapCache = new Map();
+    const wrapWorkerCtor = NativeCtor => {
+      if (!NativeCtor) return NativeCtor;
+      const Guarded = function (url, options) {
+        const abs = new URL(url, BASE).href;
+        const type = (options && options.type) || 'classic';
+        const cacheKey = abs + '|' + type;
+        let blobUrl = wrapCache.get(cacheKey);
+        if (!blobUrl) {
+          const call = '(' + preludeSrc + ')(' + JSON.stringify(ALLOW) + ','
+            + JSON.stringify(DENY) + ',' + JSON.stringify(abs) + ');\n';
+          let code;
+          if (abs.startsWith('data:')) {
+            const comma = abs.indexOf(',');
+            const meta = abs.slice(5, comma);
+            const body = abs.slice(comma + 1);
+            const source = meta.endsWith(';base64') ? atob(body) : decodeURIComponent(body);
+            code = call + source;
+          } else if (type === 'module') {
+            code = call + 'await import(' + JSON.stringify(abs) + ');\n';
+          } else {
+            code = call + 'importScripts(' + JSON.stringify(abs) + ');\n';
+          }
+          blobUrl = URL.createObjectURL(new Blob([code], { type: 'text/javascript' }));
+          wrapCache.set(cacheKey, blobUrl);
+        }
+        return new NativeCtor(blobUrl, options);
+      };
+      Guarded.prototype = NativeCtor.prototype;
+      return Guarded;
+    };
+    if (G.Worker) lock(G, 'Worker', wrapWorkerCtor(G.Worker));
+    if (G.SharedWorker) lock(G, 'SharedWorker', wrapWorkerCtor(G.SharedWorker));
+
+    if (typeof window === 'undefined') {
+      // Inside a worker: restore relative-URL resolution against the
+      // original script URL (the wrapper blob would otherwise be the base).
+      const resolve = u => { try { return new URL(u, BASE).href; } catch { return u; } };
+      const nativeFetch = G.fetch.bind(G);
+      lock(G, 'fetch', function (input, init) {
+        if (typeof input === 'string' || input instanceof URL) input = resolve(input);
+        else if (input && typeof input.url === 'string') input = new Request(resolve(input.url), input);
+        return nativeFetch(input, init);
+      });
+      const nativeOpen = XMLHttpRequest.prototype.open;
+      XMLHttpRequest.prototype.open = function (method, url, ...rest) {
+        return nativeOpen.call(this, method, resolve(url), ...rest);
+      };
+      const nativeImport = G.importScripts;
+      if (nativeImport) {
+        lock(G, 'importScripts', function (...urls) {
+          return nativeImport(...urls.map(resolve));
+        });
+      }
+    }
+  };
+
+  __guardPrelude(ALLOW, DENY, location.href);
+
+  if (navigator.sendBeacon) {
     const nativeBeacon = navigator.sendBeacon.bind(navigator);
-    lock(Navigator.prototype, 'sendBeacon', function (url, data) {{
-      if (!allowed(url)) return false;
-      return nativeBeacon(url, data);
-    }});
-  }}
-  const NoRTC = function () {{ throw blocked('WebRTC is disabled while --allow-origin/--deny-url-pattern is set'); }};
-  lock(window, 'RTCPeerConnection', NoRTC);
-  lock(window, 'webkitRTCPeerConnection', NoRTC);
+    const pat = (p, url) => !p.includes('*') ? url.includes(p)
+      : new RegExp('^' + p.split('*').map(s => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('.*') + '$').test(url);
+    try {
+      Object.defineProperty(Navigator.prototype, 'sendBeacon', {
+        value: function (url, data) {
+          let u; try { u = new URL(url, location.href); } catch { return false; }
+          if (!['data:', 'blob:', 'about:'].includes(u.protocol)) {
+            for (const p of DENY) if (pat(p, u.href)) return false;
+            if (ALLOW.length) {
+              if (!['http:', 'https:', 'ws:', 'wss:'].includes(u.protocol)) return false;
+              const host = u.hostname.toLowerCase();
+              const ok = ALLOW.some(entry => {
+                entry = entry.trim();
+                if (entry.includes('://')) {
+                  let e; try { e = new URL(entry); } catch { return false; }
+                  const norm = x => [x.protocol === 'ws:' ? 'http:' : x.protocol === 'wss:' ? 'https:' : x.protocol,
+                                     x.hostname.toLowerCase(),
+                                     x.port || (x.protocol === 'https:' || x.protocol === 'wss:' ? '443' : '80')].join('|');
+                  return norm(e) === norm(u);
+                }
+                if (entry.startsWith('*.')) {
+                  const base = entry.slice(2).toLowerCase();
+                  return host === base || host.endsWith('.' + base);
+                }
+                return host === entry.toLowerCase();
+              });
+              if (!ok) return false;
+            }
+          }
+          return nativeBeacon(url, data);
+        },
+        writable: false, configurable: false,
+      });
+    } catch {}
+  }
   // A service worker's fetches run on its own target, outside this page's
   // Fetch interception (and registering one under Fetch interception can
   // hang), so registration is refused outright while the fence is up.
-  // Dedicated/shared workers need no such rule: their requests are paused
-  // by the same Fetch domain and fenced like the page's.
-  if (navigator.serviceWorker) {{
-    lock(ServiceWorkerContainer.prototype, 'register', function () {{
-      return Promise.reject(blocked('service workers are disabled while --allow-origin/--deny-url-pattern is set'));
-    }});
-  }}
-}})();"#
-    )
-}
+  if (navigator.serviceWorker) {
+    try {
+      Object.defineProperty(ServiceWorkerContainer.prototype, 'register', {
+        value: function () {
+          return Promise.reject(new DOMException(
+            'blocked by chromium-mcp guardrails (--allow-origin/--deny-url-pattern): service workers are disabled while the fence is set',
+            'SecurityError'));
+        },
+        writable: false, configurable: false,
+      });
+    } catch {}
+  }
+})();"#;
 
 /// Enforce the fence on every network request via the `Fetch` domain
 /// (documents, sub-resources, fetch/XHR, ...), plus the injected
@@ -1170,7 +1293,15 @@ mod tests {
         };
         let js = guard_script(&cfg);
         assert!(js.contains(r#"const ALLOW = ["app.test"], DENY = ["/logout"];"#), "{js}");
-        for needle in ["WebSocket", "EventSource", "sendBeacon", "RTCPeerConnection"] {
+        for needle in [
+            "WebSocket",
+            "EventSource",
+            "sendBeacon",
+            "RTCPeerConnection",
+            "__guardPrelude",
+            "SharedWorker",
+            "importScripts",
+        ] {
             assert!(js.contains(needle), "missing {needle}");
         }
         // entries are JSON-escaped, so a quote in a pattern cannot break out

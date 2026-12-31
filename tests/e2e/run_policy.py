@@ -188,7 +188,40 @@ try:
     check("fence: WebRTC disabled", r.get("rtc") == "err SecurityError", t)
     check("fence: service worker registration refused", r.get("sw") == "err SecurityError", t)
     check("fence: worker fetch blocked", r.get("worker") == "err", t)
-    evil_hits = [h for h in HITS if "from=" in h and "same" not in h]
+    # worker channels: the guard prelude must run inside workers too
+    script2 = r"""(async () => {
+      const out = {};
+      const run = (make, ms) => new Promise(res => {
+        let w; try { w = make(); } catch (e) { return res('ctor-err ' + e.name); }
+        const port = w.port || w; if (w.port) w.port.start();
+        port.onmessage = e => res(e.data);
+        w.onerror = e => res('workererror');
+        setTimeout(() => res('timeout'), ms || 4000);
+      });
+      const wsCode = "try{new WebSocket('ws://localhost:8123/ws-in-worker');postMessage('constructed')}"
+        + "catch(e){postMessage('err '+e.name)}";
+      out.blobWorker = await run(() => new Worker(URL.createObjectURL(new Blob([wsCode], {type:'text/javascript'}))));
+      out.urlWorker = await run(() => new Worker('/worker-probe.js'));
+      out.moduleWorker = await run(() => new Worker(
+        URL.createObjectURL(new Blob([wsCode], {type:'text/javascript'})), {type:'module'}));
+      out.sharedWorker = await run(() => new SharedWorker(
+        URL.createObjectURL(new Blob(["onconnect=e=>{try{new WebSocket('ws://localhost:8123/ws-shared');e.ports[0].postMessage('constructed')}catch(err){e.ports[0].postMessage('err '+err.name)}}"], {type:'text/javascript'}))));
+      const nestedCode = "const inner=new Worker(URL.createObjectURL(new Blob(["
+        + JSON.stringify(wsCode) + "],{type:'text/javascript'})));"
+        + "inner.onmessage=e=>postMessage(e.data); inner.onerror=()=>postMessage('innererror');";
+      out.nestedWorker = await run(() => new Worker(URL.createObjectURL(new Blob([nestedCode], {type:'text/javascript'}))));
+      await new Promise(r => setTimeout(r, 300));
+      return out;
+    })()"""
+    err, t = m.call("eval_js", script=script2)
+    r = json.loads(t) if not err else {}
+    check("fence: blob worker WebSocket blocked", r.get("blobWorker") == "err SecurityError", t)
+    check("fence: URL worker WebSocket blocked", isinstance(r.get("urlWorker"), dict) and r["urlWorker"].get("ws") == "err SecurityError", t)
+    check("fence: URL worker relative fetch still works", isinstance(r.get("urlWorker"), dict) and r["urlWorker"].get("relFetch") == "ok 200", t)
+    check("fence: module worker WebSocket blocked", r.get("moduleWorker") == "err SecurityError", t)
+    check("fence: shared worker WebSocket blocked", r.get("sharedWorker") == "err SecurityError", t)
+    check("fence: nested worker WebSocket blocked", r.get("nestedWorker") == "err SecurityError", t)
+    evil_hits = [h for h in HITS if "from=" in h and "same" not in h and "worker-rel" not in h]
     check("fence: nothing reached the other host", not evil_hits, str(HITS))
     err, st = m.call("guardrails_status")
     check("fence: blocked requests recorded", "blocked requests:" in st and "localhost" in st, st)
