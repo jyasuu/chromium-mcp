@@ -108,6 +108,8 @@ Everything below is **opt-in**. Without any flag, `chromium-mcp` exposes exactly
 |---|---|
 | `--enable <list>` / `CHROMIUM_MCP_ENABLE` | Comma-separated feature groups to turn on: `snapshot`, `network`, `guardrails`, `locators`, `record`, `explore`, `uimap`, `observe`, `tabs`, `archive`, or `all`. |
 | `--max-output-chars <N>` / `CHROMIUM_MCP_MAX_OUTPUT_CHARS` | Cap the text returned by `get_content`, `get_text`, `eval_js` (and the default size of `snapshot`). `0` (default) = unlimited. Truncated output says how much was cut and how to narrow the request. |
+| `--content-boundaries` / `CHROMIUM_MCP_CONTENT_BOUNDARIES` | Wrap page-sourced output in nonce boundary markers (see below). |
+| `--config <path>` / `CHROMIUM_MCP_CONFIG` | Trusted config file; replaces config discovery (see below). |
 
 ### `snapshot` — cheap page exploration
 
@@ -165,15 +167,30 @@ With `snapshot` also enabled, `click_ref` / `type_ref` / `select_ref` accept `in
 
 | Flag / env | Meaning |
 |---|---|
-| `--allow-origin` / `CHROMIUM_MCP_ALLOW_ORIGIN` | Where documents may load from. `https://app.test` = exact origin, `app.test` = host (any scheme/port), `*.app.test` = domain + subdomains. Checked on `navigate` **and** on every document request (link clicks, redirects, `location=`, iframes) through the CDP `Fetch` domain; a blocked navigation is cancelled and the current page stays. |
-| `--deny-url-pattern` / `CHROMIUM_MCP_DENY_URL_PATTERN` | Never load matching URLs (`*` wildcard; without `*`, substring). Wins over the allow-list. |
+| `--allow-origin` / `CHROMIUM_MCP_ALLOW_ORIGIN` | Where the browser may talk to at all. `https://app.test` = exact origin, `app.test` = host (any scheme/port), `*.app.test` = domain + subdomains. Checked on `navigate` **and** on every network request — documents, sub-resources (script/img/css/font), fetch/XHR, worker requests — through the CDP `Fetch` domain; a blocked navigation is cancelled and the current page stays, a blocked sub-resource just fails to load. Include the CDN/font origins the site needs, or pages will break. |
+| `--deny-url-pattern` / `CHROMIUM_MCP_DENY_URL_PATTERN` | Never request matching URLs, documents or sub-resources (`*` wildcard; without `*`, substring). Wins over the allow-list. |
 | `--max-steps` / `CHROMIUM_MCP_MAX_STEPS` | Budget of action calls (navigate, click, type, `eval_js`, WebMCP, `*_ref`). Reads (`snapshot`, `get_*`, `network_log`, …) are free. Each action's output ends with `[steps remaining: N]`. An attempt refused by the allow-list or the risky-click check still costs a step (it stops an agent that keeps hitting the wall); calls refused by `--read-only` do not. |
 | `--read-only` / `CHROMIUM_MCP_READ_ONLY` | Refuse click, type, `eval_js`, WebMCP calls and all `*_ref` actions. Navigation and reading still work. Refused calls cost no steps. |
 | `--risky-word` / `CHROMIUM_MCP_RISKY_WORD` | Extra words that mark a click as destructive. |
+| `--action-policy <file>` / `CHROMIUM_MCP_ACTION_POLICY` | Static JSON policy denying whole action categories (or single tools), or default-deny with an allow-list. See below. |
+| `--confirm-actions <list>` / `CHROMIUM_MCP_CONFIRM_ACTIONS` | Action categories (or single tools) that need a `guardrails_confirm` approval before each single use, e.g. `eval,file_write`. |
 
-Always on with the feature: clicking something whose label looks destructive (delete, log out, pay, 刪除, 登出, …) is refused until `guardrails_confirm` approves that **one** click. The approval is a separate tool call, so MCP clients can require human approval for it. `guardrails_status` shows the active limits, remaining budget and blocked navigations.
+Always on with the feature: clicking something whose label looks destructive (delete, log out, pay, 刪除, 登出, …) is refused until `guardrails_confirm` approves that **one** click. The approval is a separate tool call, so MCP clients can require human approval for it. `guardrails_status` shows the active limits, remaining budget and blocked requests (total count plus a deduplicated sample).
 
-Passing any guardrail flag without `--enable guardrails` is an error (the server refuses to start) rather than being silently ignored. These are guard rails for an AI agent, not a security sandbox: `eval_js` (when allowed) can still do anything the page can.
+**Action policy.** `--action-policy policy.json` gates categories of action:
+
+```json
+{"default": "allow", "deny": ["eval", "file_write"]}
+{"default": "deny", "allow": ["navigate", "snapshot", "get", "confirm"]}
+```
+
+Categories: `navigate` (navigate, explore, tab_new), `click` (click, click_ref), `fill` (type_text, type_ref, select_ref), `eval` (eval_js), `webmcp` (webmcp_call_tool), `snapshot` (snapshot, screenshot, pdf), `get` (get_*, inspect_locators, explore_get, uimap_get, console_log, …), `network` (network_log, network_get_body), `wait` (wait_for), `file_write` (save_mhtml, uimap_save, screenshot), `record` (record_*, export_playwright_test), `tab` (tab_*), `close` (close_browser, tab_close), `confirm` (guardrails_confirm). An entry may also name a single tool (`"pdf"`). `deny` wins over `allow`. An unknown category/tool, unknown key, or unreadable file refuses to start — a typo must not silently match nothing. Denying `confirm` stops the agent approving its own actions (gate `guardrails_confirm` in the MCP client if a human should approve instead). Policy refusals cost no steps.
+
+**Confirmation.** `--confirm-actions eval,file_write` makes those actions stop before running: the call fails with `confirmation required`, `guardrails_confirm` approves that one pending request (bound to that tool, single-use, expires after 60 seconds; the approval itself also expires in 60 seconds), and the caller repeats the action. Only the latest pending request is kept. `--confirm-actions` cannot include `confirm` itself. If a confirmation request is pending, `guardrails_confirm` approves it; otherwise it approves one risky click as above.
+
+**The fence.** With `--allow-origin` or `--deny-url-pattern` set, every request is checked, not just navigations: a page on an allowed origin cannot load scripts from, fetch to, or POST data to an off-list origin. Channels the `Fetch` domain cannot pause are covered by a guard script injected before page scripts run: `WebSocket` and `EventSource` to off-list origins throw, `navigator.sendBeacon` to them returns `false` (ws/wss count as http/https for exact-origin entries), WebRTC is disabled (its ICE/STUN traffic bypasses request interception), and service-worker registration is refused (a service worker's fetches run on its own target; dedicated/shared workers are fenced by the same `Fetch` interception as the page). The injected wrappers are non-configurable, but this layer is best-effort: deny the `eval` category in `--action-policy` for the strictest fence. Inline `data:`/`blob:`/`about:` URLs contact nobody and stay allowed.
+
+Passing any guardrail flag without `--enable guardrails` is an error (the server refuses to start) rather than being silently ignored. These are guard rails for an AI agent, not a security sandbox: `eval_js` (when allowed) can still do anything the page can — inside the fence.
 
 ### `locators` — element dictionary for writing tests
 
@@ -267,6 +284,34 @@ No existing tool gets a new parameter: every tool acts on the *current* tab. Sna
 
 The content is never returned: an MHTML is routinely megabytes. Files go below `--save-dir` (default `<tmp>/chromium-mcp-saves`, requires `--enable archive` to be set), the name cannot contain path characters, nothing is overwritten unless asked, and an oversized archive is refused without leaving a partial file. It does not change the page, so it works in `--read-only` mode and costs no step. With the HTTP transport the file lives on the *server*. There is deliberately no HAR export: the request log has no headers, timing breakdown or bodies, so a "HAR" would look standard while being incomplete.
 
+### Content boundaries — unforgeable untrusted-content markers
+
+```bash
+./target/release/chromium-mcp --content-boundaries
+```
+
+Page-sourced output (`get_content`, `get_text`, `eval_js`, `snapshot`, `get_content_clean`, `inspect_locators`, `network_log`, `network_get_body`, `console_log`, `explore`, `explore_get`, `uimap_get`, `webmcp_list_tools`, `webmcp_call_tool`) is wrapped in markers carrying a random nonce generated once per server process (per session with `--isolate-sessions`):
+
+```text
+--- CHROMIUM_MCP_PAGE_CONTENT nonce=<32 hex chars> origin=https://example.com ---
+[page content]
+--- END_CHROMIUM_MCP_PAGE_CONTENT nonce=<same> ---
+```
+
+A page can imitate the fixed untrusted-content banner, but it cannot guess the nonce, so it cannot forge the end marker and smuggle text that looks like trusted tool output. The origin is the current page's origin (`unknown` when there is none). Markers sit outside the `--max-output-chars` budget and outside trusted footers such as `[steps remaining: N]`. This is defence in depth: it only works if the model/orchestrator respects the markers. Errors that quote page text, `navigate` titles and tab titles are not wrapped.
+
+### Config files — project config is untrusted
+
+Settings can come from JSON config files whose keys are the kebab-case flag names (`"enable": ["snapshot","guardrails"]`, `"allow-origin": ["app.test"]`, `"max-steps": 30`, …; list keys accept an array or a comma-separated string). Flags and environment variables always win over config files.
+
+| File | Trust |
+|---|---|
+| `./chromium-mcp.json` (auto-discovered in the working directory) | **Untrusted** — whoever wrote the repository controls it. Only `headed` and `max-output-chars` are honoured; every other key (origins, policies, paths, transport, features, …) is ignored with a warning on stderr. An unparseable project file is ignored with a warning. |
+| `~/.chromium-mcp/config.json` | Trusted (the operator's own file); all keys honoured, wins over the project file. |
+| `--config <path>` / `CHROMIUM_MCP_CONFIG` | Trusted; replaces discovery entirely (project and home files are not read). |
+
+A trusted file with an unknown key, a wrong type, or invalid JSON refuses to start, so a typo cannot silently drop a safety limit.
+
 ### HTTP transport: shared browser or isolated sessions
 
 By default every HTTP session shares one browser and one tab, so a client that opens a new session per call still continues on the same page. Everything is shared then: the page, snapshot refs, request / console logs, the recorder and the `--max-steps` budget. That is fine for one agent and wrong for several.
@@ -299,8 +344,8 @@ Tool names, descriptions and parameter schemas are sent to the model on every re
 | + `tabs` | +4 | +1,557 | +389 |
 | + `uimap` | +2 | +1,402 | +350 |
 | + `archive` | +1 | +881 | +220 |
-| + `guardrails` | +2 | +836 | +209 |
-| `--enable all` | 37 | 24,256 | ≈ 6,060 |
+| + `guardrails` | +2 | +1,035 | +259 |
+| `--enable all` | 37 | 24,455 | ≈ 6,114 |
 
 So the main lever is simply to enable only what a task needs. Two more switches:
 

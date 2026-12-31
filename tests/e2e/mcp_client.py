@@ -2,12 +2,13 @@
 import json, os, select, subprocess
 
 class Mcp:
-    def __init__(self, args, env=None, binary="./target/debug/chromium-mcp"):
+    def __init__(self, args, env=None, binary="./target/debug/chromium-mcp", cwd=None, stderr=None):
         e = dict(os.environ)
-        for k in ("CHROMIUM_MCP_ENABLE", "CHROMIUM_MCP_MAX_OUTPUT_CHARS"): e.pop(k, None)
+        for k in list(e):
+            if k.startswith("CHROMIUM_MCP_"): e.pop(k, None)
         e.update(env or {})
         self.p = subprocess.Popen([binary, *args], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                  stderr=subprocess.DEVNULL, env=e, text=True)
+                                  stderr=stderr or subprocess.DEVNULL, env=e, text=True, cwd=cwd)
         self.n = 0
         self._rpc("initialize", {"protocolVersion": "2025-06-18", "capabilities": {},
                                  "clientInfo": {"name": "e2e", "version": "0"}})

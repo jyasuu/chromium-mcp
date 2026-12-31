@@ -130,6 +130,7 @@ impl ChromiumServer {
         &self,
         Parameters(p): Parameters<NetworkLogParams>,
     ) -> Result<String, McpError> {
+        self.policy_gate("network_log")?;
         let net = self
             .cfg
             .net
@@ -147,11 +148,13 @@ impl ChromiumServer {
         if p.clear.unwrap_or(false) {
             net.clear();
         }
-        Ok(apply_budget(
-            out,
-            self.cfg.max_output_chars,
-            "Lower `limit`, or filter with `url_contains`.",
-        ))
+        Ok(self
+            .bound(apply_budget(
+                out,
+                self.cfg.max_output_chars,
+                "Lower `limit`, or filter with `url_contains`.",
+            ))
+            .await)
     }
 
     #[tool(
@@ -161,6 +164,7 @@ impl ChromiumServer {
         &self,
         Parameters(p): Parameters<NetworkBodyParams>,
     ) -> Result<String, McpError> {
+        self.policy_gate("network_get_body")?;
         let net = self
             .cfg
             .net
@@ -190,20 +194,19 @@ impl ChromiumServer {
             body
         };
         let out = format!("{}\n{}", crate::snapshot::UNTRUSTED_BANNER, text);
-        Ok(apply_budget(
-            out,
-            max.max(1),
-            "Raise `max_chars` to read more.",
-        ))
+        Ok(self
+            .bound(apply_budget(out, max.max(1), "Raise `max_chars` to read more."))
+            .await)
     }
 }
 
 #[tool_router(router = guardrails_router, vis = "pub(crate)")]
 impl ChromiumServer {
     #[tool(
-        description = "Show the limits this server enforces: allowed origins, denied URL patterns, read-only mode, remaining step budget, the risky-action check, and navigations blocked so far. Read it before exploring and stay within it."
+        description = "Show the limits this server enforces: allowed origins, denied URL patterns, read-only mode, the action policy, categories needing confirmation, remaining step budget, the risky-action check, and navigations blocked so far. Read it before exploring and stay within it."
     )]
     async fn guardrails_status(&self) -> Result<String, McpError> {
+        self.policy_gate("guardrails_status")?;
         let g = self
             .cfg
             .guard
@@ -213,17 +216,24 @@ impl ChromiumServer {
     }
 
     #[tool(
-        description = "Approve exactly ONE click that was blocked because its label looks destructive (delete, log out, pay, ...). Call it only when the user wants that action, then repeat the click. The approval is consumed by the next risky click."
+        description = "Approve exactly ONE blocked action: either the pending `--confirm-actions` request (the error said 'confirmation required'; the approval is bound to that one tool and expires in 60 seconds), or, if none is pending, one click whose label looks destructive (delete, log out, pay, ...). Call it only when the user wants that action, then repeat it. The approval is single-use."
     )]
     async fn guardrails_confirm(
         &self,
         Parameters(p): Parameters<ConfirmParams>,
     ) -> Result<String, McpError> {
+        self.policy_gate("guardrails_confirm")?;
         let g = self
             .cfg
             .guard
             .as_ref()
             .ok_or_else(|| McpError::internal_error("guardrails are not active", None))?;
+        if let Some(what) = g.approve_pending() {
+            tracing::info!(note = %p.note, approved = %what, "guardrails: confirm-actions request approved once");
+            return Ok(format!(
+                "Approved one use of {what}. Repeat it now (within 60 seconds)."
+            ));
+        }
         tracing::info!(note = %p.note, "guardrails: risky action approved once");
         g.approve_once();
         Ok("Approved one risky action. Repeat the click now.".to_string())
@@ -239,6 +249,7 @@ impl ChromiumServer {
         &self,
         Parameters(p): Parameters<InspectLocatorsParams>,
     ) -> Result<String, McpError> {
+        self.policy_gate("inspect_locators")?;
         let opts = serde_json::json!({
             "selector": p.selector,
             "includeHidden": p.include_hidden.unwrap_or(false),
@@ -268,11 +279,13 @@ impl ChromiumServer {
                 total - shown
             ));
         }
-        Ok(apply_budget(
-            out,
-            self.cfg.max_output_chars,
-            "Narrow with `selector` or lower `max_items`.",
-        ))
+        Ok(self
+            .bound(apply_budget(
+                out,
+                self.cfg.max_output_chars,
+                "Narrow with `selector` or lower `max_items`.",
+            ))
+            .await)
     }
 
     #[tool(
@@ -282,6 +295,7 @@ impl ChromiumServer {
         &self,
         Parameters(p): Parameters<CleanContentParams>,
     ) -> Result<String, McpError> {
+        self.policy_gate("get_content_clean")?;
         let v = self
             .run_page_script(
                 crate::locators::CLEAN_SCRIPT,
@@ -289,11 +303,13 @@ impl ChromiumServer {
             )
             .await?;
         let html = v.get("html").and_then(|h| h.as_str()).unwrap_or("").to_string();
-        Ok(apply_budget(
-            format!("{}\n{}", crate::snapshot::UNTRUSTED_BANNER, html),
-            self.cfg.max_output_chars,
-            "Pass a more specific `selector`.",
-        ))
+        Ok(self
+            .bound(apply_budget(
+                format!("{}\n{}", crate::snapshot::UNTRUSTED_BANNER, html),
+                self.cfg.max_output_chars,
+                "Pass a more specific `selector`.",
+            ))
+            .await)
     }
 }
 
@@ -424,6 +440,7 @@ impl ChromiumServer {
         &self,
         Parameters(p): Parameters<RecordStartParams>,
     ) -> Result<String, McpError> {
+        self.policy_gate("record_start")?;
         let r = self
             .cfg
             .recorder
@@ -443,6 +460,7 @@ impl ChromiumServer {
         description = "Stop recording. The steps are kept until the next `record_start`; call `export_playwright_test` to get the script."
     )]
     async fn record_stop(&self) -> Result<String, McpError> {
+        self.policy_gate("record_stop")?;
         let r = self
             .cfg
             .recorder
@@ -461,6 +479,7 @@ impl ChromiumServer {
         &self,
         Parameters(p): Parameters<RecordAssertParams>,
     ) -> Result<String, McpError> {
+        self.policy_gate("record_assert")?;
         let r = self
             .cfg
             .recorder
@@ -515,6 +534,7 @@ impl ChromiumServer {
         &self,
         Parameters(p): Parameters<ExportParams>,
     ) -> Result<String, McpError> {
+        self.policy_gate("export_playwright_test")?;
         let r = self
             .cfg
             .recorder
@@ -594,10 +614,14 @@ impl ChromiumServer {
             }
         }
         store.set(map);
-        Ok(Self::with_steps(
-            apply_budget(out, self.cfg.max_output_chars, "Lower `max_pages`."),
-            remaining,
-        ))
+        let out = self
+            .bound(apply_budget(
+                out,
+                self.cfg.max_output_chars,
+                "Lower `max_pages`.",
+            ))
+            .await;
+        Ok(Self::with_steps(out, remaining))
     }
 
     #[tool(
@@ -607,6 +631,7 @@ impl ChromiumServer {
         &self,
         Parameters(p): Parameters<ExploreGetParams>,
     ) -> Result<String, McpError> {
+        self.policy_gate("explore_get")?;
         let store = self
             .cfg
             .explore
@@ -620,11 +645,13 @@ impl ChromiumServer {
                 .ok_or_else(none)?
                 .map_err(|m| McpError::invalid_params(m, None))?,
         };
-        Ok(apply_budget(
-            out,
-            self.cfg.max_output_chars,
-            "Read a single page with `page`.",
-        ))
+        Ok(self
+            .bound(apply_budget(
+                out,
+                self.cfg.max_output_chars,
+                "Read a single page with `page`.",
+            ))
+            .await)
     }
 }
 
@@ -731,6 +758,7 @@ impl ChromiumServer {
         &self,
         Parameters(p): Parameters<UiMapSaveParams>,
     ) -> Result<String, McpError> {
+        self.policy_gate("uimap_save")?;
         let store = self
             .cfg
             .uimap
@@ -769,6 +797,7 @@ impl ChromiumServer {
         &self,
         Parameters(p): Parameters<UiMapGetParams>,
     ) -> Result<String, McpError> {
+        self.policy_gate("uimap_get")?;
         let store = self
             .cfg
             .uimap
@@ -802,11 +831,13 @@ impl ChromiumServer {
                 ));
             }
         }
-        Ok(apply_budget(
-            out,
-            self.cfg.max_output_chars,
-            "Use `check: false` or save smaller maps.",
-        ))
+        Ok(self
+            .bound(apply_budget(
+                out,
+                self.cfg.max_output_chars,
+                "Use `check: false` or save smaller maps.",
+            ))
+            .await)
     }
 }
 
@@ -878,6 +909,7 @@ impl ChromiumServer {
         &self,
         Parameters(p): Parameters<WaitForParams>,
     ) -> Result<String, McpError> {
+        self.policy_gate("wait_for")?;
         let net_idle = p.network_idle.unwrap_or(false);
         let page_cond = p.text.is_some()
             || p.text_gone.is_some()
@@ -984,6 +1016,7 @@ impl ChromiumServer {
         &self,
         Parameters(p): Parameters<ConsoleLogParams>,
     ) -> Result<String, McpError> {
+        self.policy_gate("console_log")?;
         let log = self
             .cfg
             .console
@@ -1002,11 +1035,13 @@ impl ChromiumServer {
         if p.clear.unwrap_or(false) {
             log.clear();
         }
-        Ok(apply_budget(
-            out,
-            self.cfg.max_output_chars,
-            "Lower `limit` or filter with `contains`.",
-        ))
+        Ok(self
+            .bound(apply_budget(
+                out,
+                self.cfg.max_output_chars,
+                "Lower `limit` or filter with `contains`.",
+            ))
+            .await)
     }
 }
 
@@ -1071,6 +1106,7 @@ impl ChromiumServer {
         description = "List all open tabs: `id url \"title\"`, the current one marked with *. Tabs opened by the page itself (popups, target=_blank links) appear here too."
     )]
     async fn tab_list(&self) -> Result<String, McpError> {
+        self.policy_gate("tab_list")?;
         let tabs = self.browser.tab_list().await.map_err(internal_error)?;
         Ok(crate::tabs::format_tabs(&tabs))
     }
@@ -1082,6 +1118,7 @@ impl ChromiumServer {
         &self,
         Parameters(p): Parameters<TabIdParams>,
     ) -> Result<String, McpError> {
+        self.policy_gate("tab_switch")?;
         let t = self.browser.tab_switch(&p.id).await.map_err(|e| {
             McpError::invalid_params(format!("{e:#}"), None)
         })?;
@@ -1096,6 +1133,7 @@ impl ChromiumServer {
         &self,
         Parameters(p): Parameters<TabCloseParams>,
     ) -> Result<String, McpError> {
+        self.policy_gate("tab_close")?;
         let out = self
             .browser
             .tab_close(p.id.as_deref())
@@ -1128,6 +1166,7 @@ impl ChromiumServer {
         &self,
         Parameters(p): Parameters<SaveMhtmlParams>,
     ) -> Result<String, McpError> {
+        self.policy_gate("save_mhtml")?;
         let dir = self
             .cfg
             .save_dir

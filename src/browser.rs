@@ -284,6 +284,16 @@ impl BrowserManager {
             .await
     }
 
+    /// Current URL without launching Chrome just to answer (for labelling
+    /// output with its origin). `None` when no browser is running.
+    pub async fn current_url_if_running(&self) -> Option<String> {
+        let page = {
+            let guard = self.session.lock().await;
+            guard.as_ref()?.page.clone()
+        };
+        page.url().await.ok().flatten()
+    }
+
     /// Returns the full page HTML, or (if `selector` is given) the inner
     /// HTML of the first matching element.
     pub async fn get_content(&self, selector: Option<String>) -> Result<String> {

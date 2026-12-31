@@ -2,12 +2,19 @@
 //!
 //! Keeps autonomous exploration inside a box:
 //!
-//! * `--allow-origin` / `--deny-url-pattern`: where the browser may navigate.
-//!   Enforced on the `navigate` tool *and* on every document request (clicks,
-//!   redirects, `location = ...`, iframes) through the CDP `Fetch` domain.
+//! * `--allow-origin` / `--deny-url-pattern`: where the browser may talk to
+//!   at all. Enforced on the `navigate` tool, on every network request
+//!   (documents, sub-resources, fetch/XHR, ...) through the CDP `Fetch`
+//!   domain, and — for the channels `Fetch` cannot see (WebSocket,
+//!   EventSource, `sendBeacon`) — by a guard script injected before page
+//!   scripts run. WebRTC is disabled while the fence is up.
 //! * `--max-steps`: a budget of state-changing tool calls; the remaining count
 //!   is appended to each action's output.
 //! * `--read-only`: no clicking, typing, `eval_js` or WebMCP calls.
+//! * `--action-policy <file>`: deny whole categories of action (or single
+//!   tools) outright, or default-deny with an allow-list.
+//! * `--confirm-actions <list>`: categories (or single tools) that need a
+//!   `guardrails_confirm` approval before each single use, e.g. `eval`.
 //! * A risky-action check: clicking something whose label looks destructive
 //!   (delete, log out, pay, ...) is refused until a human-visible
 //!   `guardrails_confirm` call approves that single action.
@@ -17,12 +24,13 @@
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use chromiumoxide::cdp::browser_protocol::fetch::{
     ContinueRequestParams, EnableParams, EventRequestPaused, FailRequestParams, RequestPattern,
 };
-use chromiumoxide::cdp::browser_protocol::network::{ErrorReason, ResourceType};
+use chromiumoxide::cdp::browser_protocol::network::ErrorReason;
 use chromiumoxide::Page;
 use futures::StreamExt;
 use url::Url;
@@ -60,6 +68,206 @@ const DEFAULT_RISKY_WORDS: &[&str] = &[
     "確認付款",
 ];
 
+/// How long a confirmation request (and the approval it produces) stays
+/// valid. After that the action must be requested again, so a stale approval
+/// cannot unlock an action long after a human looked at it.
+pub const CONFIRM_TTL: Duration = Duration::from_secs(60);
+
+/// Action categories a policy / confirmation list can name. A tool belongs
+/// to one or more categories (e.g. `screenshot` is both `snapshot` and
+/// `file_write` because it also writes a PNG to disk); a list entry matches
+/// a tool when it equals the tool's name or one of its categories.
+pub const ACTION_CATEGORIES: &[&str] = &[
+    "navigate",
+    "click",
+    "fill",
+    "eval",
+    "webmcp",
+    "snapshot",
+    "get",
+    "network",
+    "wait",
+    "file_write",
+    "record",
+    "tab",
+    "close",
+    "confirm",
+];
+
+/// Every tool name a policy entry may name directly.
+pub const POLICY_TOOLS: &[&str] = &[
+    "navigate",
+    "get_url",
+    "get_content",
+    "get_text",
+    "click",
+    "type_text",
+    "eval_js",
+    "webmcp_list_tools",
+    "webmcp_call_tool",
+    "screenshot",
+    "pdf",
+    "close_browser",
+    "snapshot",
+    "click_ref",
+    "select_ref",
+    "type_ref",
+    "network_log",
+    "network_get_body",
+    "guardrails_status",
+    "guardrails_confirm",
+    "inspect_locators",
+    "get_content_clean",
+    "record_start",
+    "record_stop",
+    "record_assert",
+    "export_playwright_test",
+    "explore",
+    "explore_get",
+    "uimap_save",
+    "uimap_get",
+    "wait_for",
+    "console_log",
+    "tab_new",
+    "tab_list",
+    "tab_switch",
+    "tab_close",
+    "save_mhtml",
+];
+
+/// Categories of one tool. Unknown tools have none (they can still be named
+/// directly in a policy).
+pub fn categories_of(tool: &str) -> &'static [&'static str] {
+    match tool {
+        "navigate" | "explore" => &["navigate"],
+        "click" | "click_ref" => &["click"],
+        "type_text" | "type_ref" | "select_ref" => &["fill"],
+        "eval_js" => &["eval"],
+        "webmcp_call_tool" => &["webmcp"],
+        "snapshot" | "pdf" => &["snapshot"],
+        "screenshot" => &["snapshot", "file_write"],
+        "save_mhtml" | "uimap_save" => &["file_write"],
+        "network_log" | "network_get_body" => &["network", "get"],
+        "wait_for" => &["wait"],
+        "record_start" | "record_stop" | "record_assert" | "export_playwright_test" => {
+            &["record"]
+        }
+        "tab_new" => &["navigate", "tab"],
+        "tab_list" => &["tab", "get"],
+        "tab_switch" => &["tab"],
+        "tab_close" => &["tab", "close"],
+        "close_browser" => &["close"],
+        "guardrails_confirm" => &["confirm"],
+        "get_url" | "get_content" | "get_text" | "webmcp_list_tools" | "guardrails_status"
+        | "inspect_locators" | "get_content_clean" | "explore_get" | "uimap_get"
+        | "console_log" => &["get"],
+        _ => &[],
+    }
+}
+
+fn entry_matches(entry: &str, tool: &str) -> bool {
+    entry == tool || categories_of(tool).contains(&entry)
+}
+
+/// Reject list entries that name neither a category nor a tool: a typo in a
+/// safety list must fail loudly at startup, not silently match nothing.
+pub fn validate_policy_entries(entries: &[String], what: &str) -> Result<(), String> {
+    for e in entries {
+        if !ACTION_CATEGORIES.contains(&e.as_str()) && !POLICY_TOOLS.contains(&e.as_str()) {
+            return Err(format!(
+                "{what}: unknown action `{e}`. Categories: {}. Or name a tool directly (e.g. `eval_js`).",
+                ACTION_CATEGORIES.join(", ")
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// A static action policy (`--action-policy <file>`):
+/// `{"default": "allow", "deny": ["eval", "file_write"]}` or the restrictive
+/// `{"default": "deny", "allow": ["navigate", "snapshot", "click", "get"]}`.
+/// `deny` always wins over `allow`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ActionPolicy {
+    pub default_deny: bool,
+    pub allow: Vec<String>,
+    pub deny: Vec<String>,
+}
+
+impl ActionPolicy {
+    pub fn parse_json(text: &str, source: &str) -> Result<Self, String> {
+        let v: serde_json::Value = serde_json::from_str(text)
+            .map_err(|e| format!("{source}: invalid JSON: {e}"))?;
+        let obj = v
+            .as_object()
+            .ok_or_else(|| format!("{source}: policy must be a JSON object"))?;
+        for k in obj.keys() {
+            if !matches!(k.as_str(), "default" | "allow" | "deny") {
+                return Err(format!(
+                    "{source}: unknown key `{k}` (allowed: default, allow, deny)"
+                ));
+            }
+        }
+        let default_deny = match obj.get("default") {
+            None => false,
+            Some(serde_json::Value::String(s)) if s == "allow" => false,
+            Some(serde_json::Value::String(s)) if s == "deny" => true,
+            Some(other) => {
+                return Err(format!(
+                    "{source}: \"default\" must be \"allow\" or \"deny\", got {other}"
+                ))
+            }
+        };
+        let list = |key: &str| -> Result<Vec<String>, String> {
+            match obj.get(key) {
+                None => Ok(Vec::new()),
+                Some(serde_json::Value::Array(a)) => a
+                    .iter()
+                    .map(|x| {
+                        x.as_str().map(str::to_string).ok_or_else(|| {
+                            format!("{source}: \"{key}\" must be an array of strings")
+                        })
+                    })
+                    .collect(),
+                Some(_) => Err(format!("{source}: \"{key}\" must be an array of strings")),
+            }
+        };
+        let allow = list("allow")?;
+        let deny = list("deny")?;
+        validate_policy_entries(&allow, &format!("{source} \"allow\""))?;
+        validate_policy_entries(&deny, &format!("{source} \"deny\""))?;
+        Ok(Self {
+            default_deny,
+            allow,
+            deny,
+        })
+    }
+
+    /// Why this tool is denied, if it is.
+    fn denial(&self, tool: &str) -> Option<String> {
+        if let Some(e) = self.deny.iter().find(|e| entry_matches(e, tool)) {
+            return Some(format!(
+                "blocked by --action-policy: `{tool}` matches denied action `{e}`"
+            ));
+        }
+        if self.default_deny && !self.allow.iter().any(|e| entry_matches(e, tool)) {
+            return Some(format!(
+                "blocked by --action-policy: `{tool}` is not in the allow list (default is deny)"
+            ));
+        }
+        None
+    }
+
+    fn describe(&self) -> String {
+        format!(
+            "default {}, allow [{}], deny [{}]",
+            if self.default_deny { "deny" } else { "allow" },
+            self.allow.join(", "),
+            self.deny.join(", ")
+        )
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct GuardConfig {
     /// Allowed origins/hosts. Empty = no origin restriction.
@@ -74,6 +282,11 @@ pub struct GuardConfig {
     pub read_only: bool,
     /// Extra risky words, added to the built-in list.
     pub extra_risky_words: Vec<String>,
+    /// Static action policy (`--action-policy`), if given.
+    pub action_policy: Option<ActionPolicy>,
+    /// Categories / tools needing a `guardrails_confirm` approval per use
+    /// (`--confirm-actions`).
+    pub confirm_actions: Vec<String>,
 }
 
 impl GuardConfig {
@@ -82,6 +295,34 @@ impl GuardConfig {
     pub fn restricts_navigation(&self) -> bool {
         !self.allow_origins.is_empty() || !self.deny_url_patterns.is_empty()
     }
+
+    /// Startup validation of the policy lists.
+    pub fn validate(&self) -> Result<(), String> {
+        validate_policy_entries(&self.confirm_actions, "--confirm-actions")?;
+        // Requiring confirmation for the confirmation tool itself could never
+        // be satisfied: the approval is granted inside that very tool.
+        if self
+            .confirm_actions
+            .iter()
+            .any(|e| e == "confirm" || e == "guardrails_confirm")
+        {
+            return Err(
+                "--confirm-actions cannot include `confirm` / `guardrails_confirm`: \
+                 the approval is granted by that tool, so it could never be approved. \
+                 To stop the agent approving its own actions, deny `confirm` in \
+                 --action-policy and gate `guardrails_confirm` in the MCP client instead."
+                    .to_string(),
+            );
+        }
+        Ok(())
+    }
+}
+
+/// One confirmation request, or the single-use approval it produced.
+struct PendingConfirm {
+    tool: String,
+    matched: String,
+    expires: Instant,
 }
 
 pub struct Guard {
@@ -89,6 +330,12 @@ pub struct Guard {
     used: AtomicUsize,
     approved_once: AtomicBool,
     blocked: Mutex<Vec<String>>,
+    blocked_total: AtomicUsize,
+    /// Latest action waiting for `guardrails_confirm` (only one at a time;
+    /// a newer request replaces an older one).
+    pending_confirm: Mutex<Option<PendingConfirm>>,
+    /// Single-use approval for one specific tool, from `guardrails_confirm`.
+    approved_confirm: Mutex<Option<PendingConfirm>>,
 }
 
 impl Guard {
@@ -98,6 +345,9 @@ impl Guard {
             used: AtomicUsize::new(0),
             approved_once: AtomicBool::new(false),
             blocked: Mutex::new(Vec::new()),
+            blocked_total: AtomicUsize::new(0),
+            pending_confirm: Mutex::new(None),
+            approved_confirm: Mutex::new(None),
         }
     }
 
@@ -109,8 +359,25 @@ impl Guard {
 
     /// May the browser load this URL as a document?
     pub fn check_url(&self, raw: &str) -> Result<(), String> {
+        self.check_url_inner(raw, true)
+    }
+
+    /// May the browser make this (sub-resource / fetch / XHR / ...) request?
+    /// Like [`Self::check_url`], except inline `data:`/`blob:`/`about:` URLs
+    /// are fine (they contact nobody) and `ws:`/`wss:` count as their
+    /// http(s) counterparts.
+    pub fn check_request_url(&self, raw: &str) -> Result<(), String> {
+        self.check_url_inner(raw, false)
+    }
+
+    fn check_url_inner(&self, raw: &str, document: bool) -> Result<(), String> {
         // Blank pages are always fine.
         if raw == "about:blank" {
+            return Ok(());
+        }
+        if !document
+            && (raw.starts_with("data:") || raw.starts_with("blob:") || raw.starts_with("about:"))
+        {
             return Ok(());
         }
         for pat in &self.cfg.deny_url_patterns {
@@ -122,7 +389,12 @@ impl Guard {
             return Ok(());
         }
         let parsed = Url::parse(raw).map_err(|_| format!("URL not allowed (unparseable): {raw}"))?;
-        if !matches!(parsed.scheme(), "http" | "https") {
+        let schemes: &[&str] = if document {
+            &["http", "https"]
+        } else {
+            &["http", "https", "ws", "wss"]
+        };
+        if !schemes.contains(&parsed.scheme()) {
             return Err(format!(
                 "URL not allowed: scheme `{}` is not permitted when --allow-origin is set: {raw}",
                 parsed.scheme()
@@ -145,10 +417,88 @@ impl Guard {
     }
 
     pub fn note_blocked(&self, url: &str) {
+        self.blocked_total.fetch_add(1, Ordering::SeqCst);
         let mut b = self.blocked.lock().unwrap_or_else(|e| e.into_inner());
-        if b.len() < 50 {
+        // Keep a deduplicated sample: one chatty page must not flood status.
+        if b.len() < 50 && !b.iter().any(|u| u == url) {
             b.push(url.to_string());
         }
+    }
+
+    // ----- action policy / confirmation -----------------------------------
+
+    /// Policy gate for one tool call: `--action-policy` denials first, then
+    /// `--confirm-actions`. A confirmation-required call does not run; it
+    /// records a pending request (valid [`CONFIRM_TTL`]) that
+    /// `guardrails_confirm` can approve for exactly one repeat of the same
+    /// tool. Policy refusals cost no step budget (the action never ran),
+    /// like `--read-only` refusals.
+    pub fn check_policy(&self, tool: &str) -> Result<(), String> {
+        if let Some(p) = &self.cfg.action_policy {
+            if let Some(msg) = p.denial(tool) {
+                return Err(msg);
+            }
+        }
+        let Some(matched) = self
+            .cfg
+            .confirm_actions
+            .iter()
+            .find(|e| entry_matches(e, tool))
+        else {
+            return Ok(());
+        };
+        {
+            let mut approved = self
+                .approved_confirm
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(a) = approved.as_ref() {
+                if a.tool == tool && Instant::now() < a.expires {
+                    *approved = None; // single use
+                    return Ok(());
+                }
+                if Instant::now() >= a.expires {
+                    *approved = None;
+                }
+            }
+        }
+        let mut pending = self
+            .pending_confirm
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *pending = Some(PendingConfirm {
+            tool: tool.to_string(),
+            matched: matched.clone(),
+            expires: Instant::now() + CONFIRM_TTL,
+        });
+        Err(format!(
+            "confirmation required: `{tool}` matches --confirm-actions `{matched}` and was not run. \
+             If the user wants this action, call `guardrails_confirm` within {} seconds, then repeat `{tool}` exactly once.",
+            CONFIRM_TTL.as_secs()
+        ))
+    }
+
+    /// Approve the pending confirmation request, if any and not expired.
+    /// Returns what was approved. The approval is single-use, bound to that
+    /// one tool, and itself expires after [`CONFIRM_TTL`].
+    pub fn approve_pending(&self) -> Option<String> {
+        let mut pending = self
+            .pending_confirm
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let p = pending.take()?;
+        if Instant::now() >= p.expires {
+            return None;
+        }
+        let what = format!("`{}` (--confirm-actions `{}`)", p.tool, p.matched);
+        *self
+            .approved_confirm
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(PendingConfirm {
+            expires: Instant::now() + CONFIRM_TTL,
+            ..p
+        });
+        Some(what)
     }
 
     // ----- budget / mode --------------------------------------------------
@@ -157,6 +507,7 @@ impl Guard {
     /// (`None` = unlimited) or an error when the budget is spent or the
     /// action is not allowed in read-only mode.
     pub fn begin_action(&self, tool: &str, mutating: bool) -> Result<Option<usize>, String> {
+        self.check_policy(tool)?;
         if mutating && self.cfg.read_only {
             return Err(format!(
                 "`{tool}` is disabled: the server runs with --read-only (navigation and reading tools still work)"
@@ -229,16 +580,21 @@ impl Guard {
         };
         let blocked = self.blocked.lock().unwrap_or_else(|e| e.into_inner());
         format!(
-            "allow-origin: {}\ndeny-url-pattern: {}\nread-only: {}\nsteps: {}\nrisky-action check: on (+{} custom words)\nblocked navigations: {}{}",
+            "allow-origin: {}\ndeny-url-pattern: {}\nread-only: {}\naction-policy: {}\nconfirm-actions: {}\nsteps: {}\nrisky-action check: on (+{} custom words)\nblocked requests: {}{}",
             list(&c.allow_origins),
             list(&c.deny_url_patterns),
             c.read_only,
+            match &c.action_policy {
+                Some(p) => p.describe(),
+                None => "(none)".to_string(),
+            },
+            list(&c.confirm_actions),
             match self.remaining() {
                 Some(r) => format!("{r} remaining of {}", c.max_steps),
                 None => "unlimited".to_string(),
             },
             c.extra_risky_words.len(),
-            blocked.len(),
+            self.blocked_total.load(Ordering::SeqCst),
             if blocked.is_empty() {
                 String::new()
             } else {
@@ -306,10 +662,29 @@ fn origin_entry_matches(entry: &str, url: &Url) -> bool {
         None => return false,
     };
     if entry.contains("://") {
-        // Exact origin (scheme + host + port).
-        return Url::parse(entry)
-            .map(|e| e.origin() == url.origin())
-            .unwrap_or(false);
+        // Exact origin (scheme + host + port), with ws/wss counting as
+        // http/https so `https://app.test` also fences `wss://app.test`.
+        let norm = |u: &Url| {
+            let scheme = match u.scheme() {
+                "ws" => "http",
+                "wss" => "https",
+                other => other,
+            };
+            let port = u
+                .port()
+                .or(match scheme {
+                    "http" => Some(80),
+                    "https" => Some(443),
+                    _ => None,
+                })
+                .unwrap_or(0);
+            (
+                scheme.to_string(),
+                u.host_str().unwrap_or_default().to_lowercase(),
+                port,
+            )
+        };
+        return Url::parse(entry).map(|e| norm(&e) == norm(url)).unwrap_or(false);
     }
     if let Some(base) = entry.strip_prefix("*.") {
         let base = base.to_lowercase();
@@ -318,22 +693,125 @@ fn origin_entry_matches(entry: &str, url: &Url) -> bool {
     host == entry.to_lowercase()
 }
 
-/// Enforce the navigation policy for every document request (main frame and
-/// iframes) via the `Fetch` domain. Only installed when navigation is
-/// actually restricted, so an unrestricted guard adds no interception.
+/// Guard script injected before any page script runs, covering the
+/// channels the `Fetch` domain cannot pause: WebSocket, EventSource and
+/// `navigator.sendBeacon` are wrapped with the same allow/deny rules,
+/// WebRTC is disabled outright (its ICE/STUN traffic never passes through
+/// request interception), and service-worker registration is refused
+/// (a service worker's fetches run on its own target, outside this page's
+/// interception; dedicated/shared workers are covered by it). The wrappers are installed non-configurable so
+/// page script cannot simply restore the originals; this is still
+/// best-effort — a page that can run arbitrary script (e.g. via an allowed
+/// `eval_js`) is inside the trust boundary. Deny the `eval` category in
+/// `--action-policy` for the strictest fence.
+pub fn guard_script(cfg: &GuardConfig) -> String {
+    let allow = serde_json::to_string(&cfg.allow_origins).unwrap_or_else(|_| "[]".into());
+    let deny = serde_json::to_string(&cfg.deny_url_patterns).unwrap_or_else(|_| "[]".into());
+    format!(
+        r#"(() => {{
+  const ALLOW = {allow}, DENY = {deny};
+  const pat = (p, url) => {{
+    if (!p.includes('*')) return url.includes(p);
+    const parts = p.split('*'); let pos = 0;
+    for (let i = 0; i < parts.length; i++) {{
+      const part = parts[i]; if (!part) continue;
+      if (i === 0) {{ if (!url.startsWith(part)) return false; pos = part.length; }}
+      else if (i === parts.length - 1) return url.length >= pos + part.length && url.endsWith(part);
+      else {{ const idx = url.indexOf(part, pos); if (idx < 0) return false; pos = idx + part.length; }}
+    }}
+    return true;
+  }};
+  const entryMatches = (entry, u) => {{
+    entry = entry.trim();
+    const host = u.hostname.toLowerCase();
+    if (entry.includes('://')) {{
+      let e; try {{ e = new URL(entry); }} catch {{ return false; }}
+      const norm = x => [x.protocol === 'ws:' ? 'http:' : x.protocol === 'wss:' ? 'https:' : x.protocol,
+                         x.hostname.toLowerCase(),
+                         x.port || (x.protocol === 'https:' || x.protocol === 'wss:' ? '443' : '80')].join('|');
+      return norm(e) === norm(u);
+    }}
+    if (entry.startsWith('*.')) {{
+      const base = entry.slice(2).toLowerCase();
+      return host === base || host.endsWith('.' + base);
+    }}
+    return host === entry.toLowerCase();
+  }};
+  const allowed = raw => {{
+    let u; try {{ u = new URL(raw, location.href); }} catch {{ return false; }}
+    if (['data:', 'blob:', 'about:'].includes(u.protocol)) return true;
+    for (const p of DENY) if (pat(p, u.href)) return false;
+    if (!ALLOW.length) return true;
+    if (!['http:', 'https:', 'ws:', 'wss:'].includes(u.protocol)) return false;
+    return ALLOW.some(e => entryMatches(e, u));
+  }};
+  const blocked = what => new DOMException(
+    'blocked by chromium-mcp guardrails (--allow-origin/--deny-url-pattern): ' + what, 'SecurityError');
+  const lock = (obj, key, value) => {{
+    try {{ Object.defineProperty(obj, key, {{ value, writable: false, configurable: false }}); }}
+    catch {{ try {{ obj[key] = value; }} catch {{}} }}
+  }};
+  const NativeWS = window.WebSocket;
+  if (NativeWS) {{
+    const GuardedWS = function (url, protocols) {{
+      if (!allowed(url)) throw blocked('WebSocket ' + url);
+      return protocols !== undefined ? new NativeWS(url, protocols) : new NativeWS(url);
+    }};
+    GuardedWS.prototype = NativeWS.prototype;
+    for (const k of ['CONNECTING', 'OPEN', 'CLOSING', 'CLOSED']) GuardedWS[k] = NativeWS[k];
+    lock(window, 'WebSocket', GuardedWS);
+  }}
+  const NativeES = window.EventSource;
+  if (NativeES) {{
+    const GuardedES = function (url, init) {{
+      if (!allowed(url)) throw blocked('EventSource ' + url);
+      return new NativeES(url, init);
+    }};
+    GuardedES.prototype = NativeES.prototype;
+    for (const k of ['CONNECTING', 'OPEN', 'CLOSED']) GuardedES[k] = NativeES[k];
+    lock(window, 'EventSource', GuardedES);
+  }}
+  if (navigator.sendBeacon) {{
+    const nativeBeacon = navigator.sendBeacon.bind(navigator);
+    lock(Navigator.prototype, 'sendBeacon', function (url, data) {{
+      if (!allowed(url)) return false;
+      return nativeBeacon(url, data);
+    }});
+  }}
+  const NoRTC = function () {{ throw blocked('WebRTC is disabled while --allow-origin/--deny-url-pattern is set'); }};
+  lock(window, 'RTCPeerConnection', NoRTC);
+  lock(window, 'webkitRTCPeerConnection', NoRTC);
+  // A service worker's fetches run on its own target, outside this page's
+  // Fetch interception (and registering one under Fetch interception can
+  // hang), so registration is refused outright while the fence is up.
+  // Dedicated/shared workers need no such rule: their requests are paused
+  // by the same Fetch domain and fenced like the page's.
+  if (navigator.serviceWorker) {{
+    lock(ServiceWorkerContainer.prototype, 'register', function () {{
+      return Promise.reject(blocked('service workers are disabled while --allow-origin/--deny-url-pattern is set'));
+    }});
+  }}
+}})();"#
+    )
+}
+
+/// Enforce the fence on every network request via the `Fetch` domain
+/// (documents, sub-resources, fetch/XHR, ...), plus the injected
+/// [`guard_script`] for WebSocket/EventSource/beacon/WebRTC. Only installed
+/// when navigation is actually restricted, so an unrestricted guard adds
+/// no interception.
 pub async fn attach(page: &Page, guard: Arc<Guard>) -> Result<()> {
     if !guard.config().restricts_navigation() {
         return Ok(());
     }
+    // Guard script first, so it is in place before the first navigation's
+    // page scripts run. It applies to every future document on this page.
+    page.evaluate_on_new_document(guard_script(guard.config()))
+        .await?;
     let mut paused = page.event_listener::<EventRequestPaused>().await?;
     page.execute(
         EnableParams::builder()
-            .pattern(
-                RequestPattern::builder()
-                    .url_pattern("*")
-                    .resource_type(ResourceType::Document)
-                    .build(),
-            )
+            .pattern(RequestPattern::builder().url_pattern("*").build())
             .build(),
     )
     .await?;
@@ -343,10 +821,19 @@ pub async fn attach(page: &Page, guard: Arc<Guard>) -> Result<()> {
         while let Some(ev) = paused.next().await {
             let id = ev.request_id.clone();
             let url = ev.request.url.clone();
-            let res = match guard.check_url(&url) {
+            let is_document = matches!(
+                ev.resource_type,
+                chromiumoxide::cdp::browser_protocol::network::ResourceType::Document
+            );
+            let verdict = if is_document {
+                guard.check_url(&url)
+            } else {
+                guard.check_request_url(&url)
+            };
+            let res = match verdict {
                 Ok(()) => page.execute(ContinueRequestParams::new(id)).await.map(|_| ()),
                 Err(reason) => {
-                    tracing::warn!("guardrails blocked document request: {reason}");
+                    tracing::warn!("guardrails blocked request: {reason}");
                     guard.note_blocked(&url);
                     page.execute(FailRequestParams::new(id, ErrorReason::Aborted))
                         .await
@@ -504,6 +991,206 @@ mod tests {
         assert!(s.contains("allow-origin: app.test"));
         assert!(s.contains("2 remaining of 3"));
         assert!(s.contains("https://evil.test/"));
+    }
+
+    #[test]
+    fn action_policy_deny_by_category_and_tool() {
+        let p = ActionPolicy::parse_json(
+            r#"{"default":"allow","deny":["eval","pdf","file_write"]}"#,
+            "test",
+        )
+        .unwrap();
+        let g = guard(|c| c.action_policy = Some(p));
+        assert!(g.check_policy("eval_js").is_err());
+        assert!(g.check_policy("pdf").is_err());
+        // screenshot writes a file, so file_write catches it too
+        assert!(g.check_policy("screenshot").is_err());
+        assert!(g.check_policy("save_mhtml").is_err());
+        assert!(g.check_policy("click").is_ok());
+        assert!(g.check_policy("snapshot").is_ok());
+        let e = g.check_policy("eval_js").unwrap_err();
+        assert!(e.contains("--action-policy") && e.contains("`eval`"), "{e}");
+    }
+
+    #[test]
+    fn action_policy_default_deny_allow_list() {
+        let p = ActionPolicy::parse_json(
+            r#"{"default":"deny","allow":["navigate","snapshot","get","confirm"]}"#,
+            "test",
+        )
+        .unwrap();
+        let g = guard(|c| c.action_policy = Some(p));
+        assert!(g.check_policy("navigate").is_ok());
+        assert!(g.check_policy("get_text").is_ok());
+        assert!(g.check_policy("guardrails_confirm").is_ok());
+        assert!(g.check_policy("click").is_err());
+        assert!(g.check_policy("eval_js").is_err());
+        // deny wins even when the tool is also allowed
+        let p = ActionPolicy::parse_json(
+            r#"{"default":"deny","allow":["get"],"deny":["get_content"]}"#,
+            "test",
+        )
+        .unwrap();
+        let g = guard(|c| c.action_policy = Some(p));
+        assert!(g.check_policy("get_text").is_ok());
+        assert!(g.check_policy("get_content").is_err());
+    }
+
+    #[test]
+    fn action_policy_parse_rejects_bad_files() {
+        for bad in [
+            "not json",
+            r#"["eval"]"#,
+            r#"{"default":"maybe"}"#,
+            r#"{"deny":"eval"}"#,
+            r#"{"deny":[42]}"#,
+            r#"{"deny":["evla"]}"#, // typo must not silently match nothing
+            r#"{"allow":["navigate"],"surprise":true}"#,
+        ] {
+            assert!(ActionPolicy::parse_json(bad, "test").is_err(), "{bad}");
+        }
+        // empty object = allow everything
+        let p = ActionPolicy::parse_json("{}", "test").unwrap();
+        assert!(!p.default_deny && p.allow.is_empty() && p.deny.is_empty());
+    }
+
+    #[test]
+    fn confirm_actions_flow_is_single_use_and_tool_bound() {
+        let g = guard(|c| c.confirm_actions = vec!["eval".into(), "file_write".into()]);
+        assert!(g.check_policy("click").is_ok());
+        let e = g.check_policy("eval_js").unwrap_err();
+        assert!(e.contains("confirmation required"), "{e}");
+        // still blocked until approved
+        assert!(g.check_policy("eval_js").is_err());
+        let what = g.approve_pending().expect("pending approval");
+        assert!(what.contains("eval_js"), "{what}");
+        // approval is bound to eval_js, not to other confirm categories
+        assert!(g.check_policy("save_mhtml").is_err());
+        assert!(g.check_policy("eval_js").is_ok());
+        // consumed
+        assert!(g.check_policy("eval_js").is_err());
+    }
+
+    #[test]
+    fn confirm_request_and_approval_expire() {
+        let g = guard(|c| c.confirm_actions = vec!["eval".into()]);
+        assert!(g.check_policy("eval_js").is_err());
+        // age the pending request past its TTL
+        g.pending_confirm.lock().unwrap().as_mut().unwrap().expires =
+            Instant::now() - Duration::from_secs(1);
+        assert!(g.approve_pending().is_none());
+        // an approval that sits unused also expires
+        assert!(g.check_policy("eval_js").is_err());
+        assert!(g.approve_pending().is_some());
+        g.approved_confirm.lock().unwrap().as_mut().unwrap().expires =
+            Instant::now() - Duration::from_secs(1);
+        assert!(g.check_policy("eval_js").is_err());
+    }
+
+    #[test]
+    fn confirm_validation_rejects_self_confirmation_and_typos() {
+        let c = GuardConfig {
+            confirm_actions: vec!["confirm".into()],
+            ..Default::default()
+        };
+        assert!(c.validate().is_err());
+        let c = GuardConfig {
+            confirm_actions: vec!["guardrails_confirm".into()],
+            ..Default::default()
+        };
+        assert!(c.validate().is_err());
+        let c = GuardConfig {
+            confirm_actions: vec!["evla".into()],
+            ..Default::default()
+        };
+        assert!(c.validate().is_err());
+        let c = GuardConfig {
+            confirm_actions: vec!["eval".into(), "save_mhtml".into()],
+            ..Default::default()
+        };
+        assert!(c.validate().is_ok());
+    }
+
+    #[test]
+    fn policy_refusals_cost_no_steps() {
+        let g = guard(|c| {
+            c.max_steps = 2;
+            c.confirm_actions = vec!["eval".into()];
+            c.action_policy = Some(
+                ActionPolicy::parse_json(r#"{"deny":["click"]}"#, "test").unwrap(),
+            );
+        });
+        assert!(g.begin_action("click", true).is_err());
+        assert!(g.begin_action("eval_js", true).is_err());
+        assert_eq!(g.remaining(), Some(2));
+    }
+
+    #[test]
+    fn request_url_fence_covers_subresources() {
+        let g = guard(|c| {
+            c.allow_origins = vec!["https://app.test".into(), "*.corp.test".into()];
+            c.deny_url_patterns = vec!["/track".into()];
+        });
+        // same-origin sub-resources and fetch are fine
+        assert!(g.check_request_url("https://app.test/api/x").is_ok());
+        assert!(g.check_request_url("https://cdn.corp.test/lib.js").is_ok());
+        // off-list sub-resources / fetch / XHR are blocked
+        assert!(g.check_request_url("https://evil.test/pixel.gif").is_err());
+        assert!(g.check_request_url("http://app.test/api").is_err()); // scheme differs
+        // deny patterns apply to requests too, not just documents
+        assert!(g.check_request_url("https://app.test/track?x=1").is_err());
+        // inline URLs contact nobody
+        assert!(g.check_request_url("data:image/png;base64,AAAA").is_ok());
+        assert!(g.check_request_url("blob:https://app.test/1234").is_ok());
+        assert!(g.check_request_url("about:blank").is_ok());
+        // ws/wss count as http/https for exact-origin entries
+        assert!(g.check_request_url("wss://app.test/socket").is_ok());
+        assert!(g.check_request_url("ws://app.test/socket").is_err());
+        assert!(g.check_request_url("wss://evil.test/socket").is_err());
+        // documents stay stricter: no data:/blob: navigation
+        assert!(g.check_url("data:text/html,hi").is_err());
+        assert!(g.check_url("blob:https://app.test/1234").is_err());
+    }
+
+    #[test]
+    fn request_fence_deny_only_mode() {
+        // No allow-list: only deny patterns restrict requests.
+        let g = guard(|c| c.deny_url_patterns = vec!["analytics".into()]);
+        assert!(g.check_request_url("https://anything.test/app.js").is_ok());
+        assert!(g.check_request_url("https://anything.test/analytics.js").is_err());
+        assert!(g.check_request_url("file:///etc/passwd").is_ok());
+    }
+
+    #[test]
+    fn guard_script_embeds_rules_and_wrappers() {
+        let cfg = GuardConfig {
+            allow_origins: vec!["app.test".into()],
+            deny_url_patterns: vec!["/logout".into()],
+            ..Default::default()
+        };
+        let js = guard_script(&cfg);
+        assert!(js.contains(r#"const ALLOW = ["app.test"], DENY = ["/logout"];"#), "{js}");
+        for needle in ["WebSocket", "EventSource", "sendBeacon", "RTCPeerConnection"] {
+            assert!(js.contains(needle), "missing {needle}");
+        }
+        // entries are JSON-escaped, so a quote in a pattern cannot break out
+        let cfg = GuardConfig {
+            deny_url_patterns: vec![r#""; evil();//"#.into()],
+            ..Default::default()
+        };
+        let js = guard_script(&cfg);
+        assert!(js.contains(r#"\"; evil();//"#), "{js}");
+    }
+
+    #[test]
+    fn blocked_tracking_counts_total_and_dedupes_sample() {
+        let g = guard(|_| {});
+        g.note_blocked("https://evil.test/a");
+        g.note_blocked("https://evil.test/a");
+        g.note_blocked("https://evil.test/b");
+        let s = g.status_text();
+        assert!(s.contains("blocked requests: 3"), "{s}");
+        assert_eq!(s.matches("https://evil.test/a").count(), 1, "{s}");
     }
 
     #[test]

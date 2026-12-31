@@ -37,7 +37,7 @@ try:
     print("url after blocked click:", url)
     check("blocked link click leaves page unchanged", "127.0.0.1:8123/index.html" in url, url)
     err, st = m.call("guardrails_status")
-    check("blocked navigation is recorded", "example.org" in st.split("blocked navigations:")[1], st)
+    check("blocked navigation is recorded", "example.org" in st.split("blocked requests:")[1], st)
     # the page is still usable afterwards
     err, snap = m.call("snapshot"); check("page still works after block", 'heading "Checkout"' in snap, snap)
 

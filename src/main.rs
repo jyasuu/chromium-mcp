@@ -1,5 +1,6 @@
 mod archive;
 mod browser;
+mod config;
 mod console;
 mod explore;
 mod features;
@@ -20,14 +21,14 @@ mod uimap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use clap::{Parser, ValueEnum};
+use clap::{CommandFactory, FromArgMatches, Parser, ValueEnum};
 use rmcp::transport::stdio;
 use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
 use rmcp::transport::streamable_http_server::StreamableHttpService;
 use rmcp::ServiceExt;
 
 use features::{Feature, Features, ToolProfile, ToolsConfig};
-use guardrails::GuardConfig;
+use guardrails::{ActionPolicy, GuardConfig};
 use server::StoreDirs;
 use server::{ChromiumServer, ServerConfig};
 
@@ -74,15 +75,18 @@ struct Args {
     )]
     enable: Vec<Feature>,
 
-    /// [guardrails] Origins the browser may load documents from. Repeatable or
-    /// comma separated. Forms: `https://app.test` (exact origin), `app.test`
-    /// (host), `*.app.test` (domain + subdomains). Requires
-    /// `--enable guardrails`.
+    /// [guardrails] Origins the browser may talk to at all: documents,
+    /// sub-resources, fetch/XHR, WebSocket, EventSource and sendBeacon are
+    /// all fenced (WebRTC is disabled). Repeatable or comma separated.
+    /// Forms: `https://app.test` (exact origin), `app.test` (host),
+    /// `*.app.test` (domain + subdomains). Include CDN/font origins the
+    /// site needs. Requires `--enable guardrails`.
     #[arg(long, env = "CHROMIUM_MCP_ALLOW_ORIGIN", value_delimiter = ',')]
     allow_origin: Vec<String>,
 
-    /// [guardrails] URL patterns that may never be loaded (`*` wildcard;
-    /// without `*` a substring match). Requires `--enable guardrails`.
+    /// [guardrails] URL patterns that may never be requested, documents or
+    /// sub-resources (`*` wildcard; without `*` a substring match).
+    /// Requires `--enable guardrails`.
     #[arg(long, env = "CHROMIUM_MCP_DENY_URL_PATTERN", value_delimiter = ',')]
     deny_url_pattern: Vec<String>,
 
@@ -100,6 +104,36 @@ struct Args {
     /// built-in list). Requires `--enable guardrails`.
     #[arg(long, env = "CHROMIUM_MCP_RISKY_WORD", value_delimiter = ',')]
     risky_word: Vec<String>,
+
+    /// [guardrails] Static action policy JSON file:
+    /// `{"default":"allow","deny":["eval","file_write"]}` or
+    /// `{"default":"deny","allow":["navigate","snapshot","get"]}`. Entries
+    /// are action categories (navigate, click, fill, eval, webmcp, snapshot,
+    /// get, network, wait, file_write, record, tab, close, confirm) or
+    /// single tool names. Denied actions never run. Requires
+    /// `--enable guardrails`.
+    #[arg(long, env = "CHROMIUM_MCP_ACTION_POLICY")]
+    action_policy: Option<std::path::PathBuf>,
+
+    /// [guardrails] Action categories (or single tools) that need a
+    /// `guardrails_confirm` approval before each single use, comma
+    /// separated, e.g. `eval,file_write`. Requires `--enable guardrails`.
+    #[arg(long, env = "CHROMIUM_MCP_CONFIRM_ACTIONS", value_delimiter = ',')]
+    confirm_actions: Vec<String>,
+
+    /// Wrap page-sourced output (get_content, get_text, eval_js, snapshot,
+    /// console_log, ...) in boundary markers carrying a random per-process
+    /// nonce, so page text cannot forge trusted tool output.
+    #[arg(long, env = "CHROMIUM_MCP_CONTENT_BOUNDARIES")]
+    content_boundaries: bool,
+
+    /// Trusted config file (JSON, kebab-case flag names as keys). Replaces
+    /// config discovery: without it, `./chromium-mcp.json` is auto-discovered
+    /// but only its safe keys (`headed`, `max-output-chars`) are honoured,
+    /// and `~/.chromium-mcp/config.json` is trusted. Flags and environment
+    /// variables always win over config files.
+    #[arg(long, env = "CHROMIUM_MCP_CONFIG")]
+    config: Option<std::path::PathBuf>,
 
     /// [explore] Also write every exploration (index.md, sitemap.json,
     /// pages/*.md) below this directory. Requires `--enable explore`.
@@ -153,7 +187,11 @@ struct Args {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    let args = Args::parse();
+    // Parse via ArgMatches so config files can tell which values came from
+    // the command line / environment (those always win) and which are
+    // still defaults a config file may fill in.
+    let matches = Args::command().get_matches();
+    let mut args = Args::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
 
     // Always log to stderr: stdout is reserved for the MCP stdio transport's
     // JSON-RPC traffic.
@@ -164,6 +202,19 @@ async fn main() -> anyhow::Result<()> {
         .with_writer(std::io::stderr)
         .init();
 
+    // Config files (see config.rs for the trust rules).
+    let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+    let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+    let discovered = config::discover(args.config.as_deref(), &cwd, home.as_deref())
+        .map_err(anyhow::Error::msg)?;
+    for w in &discovered.warnings {
+        tracing::warn!("{w}");
+    }
+    if !discovered.sources.is_empty() {
+        tracing::info!("config: {}", discovered.sources.join("; "));
+    }
+    apply_config(&mut args, &matches, &discovered.values).map_err(anyhow::Error::msg)?;
+
     let headless = !args.headed;
     if args.isolate_sessions && !matches!(args.transport, Transport::Http) {
         anyhow::bail!("--isolate-sessions only applies to `--transport http`");
@@ -172,26 +223,44 @@ async fn main() -> anyhow::Result<()> {
         anyhow::bail!("--max-sessions / --session-idle-secs have no effect without `--isolate-sessions`");
     }
     let features = Features::from_list(&args.enable);
-    let guard_cfg = GuardConfig {
-        allow_origins: args.allow_origin.clone(),
-        deny_url_patterns: args.deny_url_pattern.clone(),
-        max_steps: args.max_steps.unwrap_or(0),
-        read_only: args.read_only,
-        extra_risky_words: args.risky_word.clone(),
-    };
     // A safety limit that is silently ignored is worse than none: refuse to
     // start if guardrail options were given but the feature is off.
     let guard_flags_given = !args.allow_origin.is_empty()
         || !args.deny_url_pattern.is_empty()
         || args.max_steps.is_some()
         || args.read_only
-        || !args.risky_word.is_empty();
+        || !args.risky_word.is_empty()
+        || args.action_policy.is_some()
+        || !args.confirm_actions.is_empty();
     if guard_flags_given && !features.has(Feature::Guardrails) {
         anyhow::bail!(
-            "--allow-origin / --deny-url-pattern / --max-steps / --read-only / --risky-word \
-             have no effect unless the feature is enabled: add `--enable guardrails`"
+            "--allow-origin / --deny-url-pattern / --max-steps / --read-only / --risky-word / \
+             --action-policy / --confirm-actions have no effect unless the feature is enabled: \
+             add `--enable guardrails`"
         );
     }
+    let action_policy = match &args.action_policy {
+        None => None,
+        Some(path) => {
+            let text = std::fs::read_to_string(path).map_err(|e| {
+                anyhow::anyhow!("cannot read --action-policy {}: {e}", path.display())
+            })?;
+            Some(
+                ActionPolicy::parse_json(&text, &format!("--action-policy {}", path.display()))
+                    .map_err(anyhow::Error::msg)?,
+            )
+        }
+    };
+    let guard_cfg = GuardConfig {
+        allow_origins: args.allow_origin.clone(),
+        deny_url_patterns: args.deny_url_pattern.clone(),
+        max_steps: args.max_steps.unwrap_or(0),
+        read_only: args.read_only,
+        extra_risky_words: args.risky_word.clone(),
+        action_policy,
+        confirm_actions: args.confirm_actions.clone(),
+    };
+    guard_cfg.validate().map_err(anyhow::Error::msg)?;
     if args.explore_dir.is_some() && !features.has(Feature::Explore) {
         anyhow::bail!("--explore-dir has no effect unless you add `--enable explore`");
     }
@@ -222,12 +291,15 @@ async fn main() -> anyhow::Result<()> {
             );
         }
     }
-    let cfg = ServerConfig::build(features, args.max_output_chars, guard_cfg, dirs).with_tools(
-        ToolsConfig {
+    let cfg = ServerConfig::build(features, args.max_output_chars, guard_cfg, dirs)
+        .with_tools(ToolsConfig {
             profile: args.tools,
             hide: args.hide_tools.clone(),
-        },
-    );
+        })
+        .with_content_boundaries(args.content_boundaries);
+    if args.content_boundaries {
+        tracing::info!("content boundaries: on (page output wrapped in nonce markers)");
+    }
     if !cfg.features.is_empty() {
         tracing::info!("enabled features: {}", cfg.features.names().join(", "));
     }
@@ -242,6 +314,138 @@ async fn main() -> anyhow::Result<()> {
             run_http(headless, args.addr, args.chrome_path, cfg, iso).await
         }
     }
+}
+
+/// Fill still-default argument values from config files. A value that came
+/// from the command line or the environment is never overridden.
+fn apply_config(
+    args: &mut Args,
+    matches: &clap::ArgMatches,
+    values: &serde_json::Map<String, serde_json::Value>,
+) -> Result<(), String> {
+    use clap::parser::ValueSource;
+    let from_config = |id: &str| {
+        matches!(
+            matches.value_source(id),
+            None | Some(ValueSource::DefaultValue)
+        )
+    };
+    macro_rules! set {
+        ($id:literal, $key:literal, $get:expr, $field:ident) => {
+            if from_config($id) {
+                if let Some(v) = $get(values, $key)? {
+                    args.$field = v;
+                }
+            }
+        };
+    }
+    if from_config("transport") {
+        if let Some(v) = config::get_string(values, "transport")? {
+            args.transport = Transport::from_str(&v, true)
+                .map_err(|_| format!("config key `transport`: unknown value `{v}` (stdio, http)"))?;
+        }
+    }
+    if from_config("addr") {
+        if let Some(v) = config::get_string(values, "addr")? {
+            args.addr = v
+                .parse()
+                .map_err(|_| format!("config key `addr`: invalid socket address `{v}`"))?;
+        }
+    }
+    set!("headed", "headed", config::get_bool, headed);
+    if from_config("chrome_path") {
+        if let Some(v) = config::get_string(values, "chrome-path")? {
+            args.chrome_path = Some(v);
+        }
+    }
+    if from_config("enable") {
+        if let Some(list) = config::get_string_list(values, "enable")? {
+            args.enable = list
+                .iter()
+                .map(|v| {
+                    Feature::from_str(v, true)
+                        .map_err(|_| format!("config key `enable`: unknown feature `{v}`"))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+        }
+    }
+    set!("allow_origin", "allow-origin", config::get_string_list, allow_origin);
+    set!(
+        "deny_url_pattern",
+        "deny-url-pattern",
+        config::get_string_list,
+        deny_url_pattern
+    );
+    if from_config("max_steps") {
+        if let Some(v) = config::get_usize(values, "max-steps")? {
+            args.max_steps = Some(v);
+        }
+    }
+    set!("read_only", "read-only", config::get_bool, read_only);
+    set!("risky_word", "risky-word", config::get_string_list, risky_word);
+    if from_config("action_policy") {
+        if let Some(v) = config::get_path(values, "action-policy")? {
+            args.action_policy = Some(v);
+        }
+    }
+    set!(
+        "confirm_actions",
+        "confirm-actions",
+        config::get_string_list,
+        confirm_actions
+    );
+    set!(
+        "content_boundaries",
+        "content-boundaries",
+        config::get_bool,
+        content_boundaries
+    );
+    if from_config("explore_dir") {
+        if let Some(v) = config::get_path(values, "explore-dir")? {
+            args.explore_dir = Some(v);
+        }
+    }
+    if from_config("uimap_dir") {
+        if let Some(v) = config::get_path(values, "uimap-dir")? {
+            args.uimap_dir = Some(v);
+        }
+    }
+    if from_config("tools") {
+        if let Some(v) = config::get_string(values, "tools")? {
+            args.tools = ToolProfile::from_str(&v, true).map_err(|_| {
+                format!("config key `tools`: unknown value `{v}` (full, explore, minimal)")
+            })?;
+        }
+    }
+    set!("hide_tools", "hide-tools", config::get_string_list, hide_tools);
+    set!(
+        "isolate_sessions",
+        "isolate-sessions",
+        config::get_bool,
+        isolate_sessions
+    );
+    if from_config("max_sessions") {
+        if let Some(v) = config::get_usize(values, "max-sessions")? {
+            args.max_sessions = Some(v);
+        }
+    }
+    if from_config("session_idle_secs") {
+        if let Some(v) = config::get_u64(values, "session-idle-secs")? {
+            args.session_idle_secs = Some(v);
+        }
+    }
+    if from_config("save_dir") {
+        if let Some(v) = config::get_path(values, "save-dir")? {
+            args.save_dir = Some(v);
+        }
+    }
+    set!(
+        "max_output_chars",
+        "max-output-chars",
+        config::get_usize,
+        max_output_chars
+    );
+    Ok(())
 }
 
 async fn run_stdio(

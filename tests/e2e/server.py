@@ -32,6 +32,7 @@ class H(http.server.SimpleHTTPRequestHandler):
             self.path = "/shop/product.html"
         return super().do_GET()
     def do_POST(self):
+        HITS.append(self.path)
         n = int(self.headers.get("content-length", 0)); body = self.rfile.read(n)
         data = json.loads(body or b"{}")
         out = json.dumps({"ok": True, "email": data.get("email")}).encode()
